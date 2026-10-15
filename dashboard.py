@@ -461,8 +461,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .table-card.collapsed > *:not(.section-title):not(.section-header),
   .table-card.collapsed .section-header > *:not(.section-title) { display: none; }
 
-  .account-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
-  .account-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .account-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 240px; gap: 12px; }
+  .account-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; height: 240px; overflow: auto; min-width: 0; }
   .account-card h3 { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 2px; }
   .account-sub, .account-note, .account-pace, .window-meta, .account-source { color: var(--muted); font-size: 12px; line-height: 1.4; }
   .account-note { margin-top: 8px; }
@@ -561,21 +561,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </nav>
 
 <div class="container">
-  <div class="chart-card wide" id="sec-accounts" data-card="accounts">
-    <div class="chart-header">
-      <h2><span class="card-caret">&#9656;</span>Accounts</h2>
-      <div class="chart-header-right">
-        <button id="accounts-refresh" type="button" onclick="refreshAccounts()" title="Ask CodexBar again for the accounts you have switched on">&#x21bb; Refresh accounts</button>
-      </div>
-    </div>
-    <p class="accounts-lead" id="accounts-lead">Reading the accounts switched on in CodexBar.</p>
-    <div class="account-grid" id="account-grid"></div>
-  </div>
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
     <div class="chart-card wide" id="sec-daily" data-card="daily">
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
-      <p class="chart-gap-note"></p>
+      <p class="chart-gap-note" data-gap="tokens"></p>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-hourly" data-card="hourly">
@@ -590,22 +580,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
-      <p class="chart-gap-note"></p>
+      <p class="chart-gap-note" data-gap="project"></p>
       <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
+    </div>
+    <div class="chart-card wide" id="sec-accounts" data-card="accounts">
+      <div class="chart-header">
+        <h2><span class="card-caret">&#9656;</span>Accounts</h2>
+        <div class="chart-header-right">
+          <button id="accounts-refresh" type="button" onclick="refreshAccounts()" title="Ask CodexBar again for the accounts you have switched on">&#x21bb; Refresh accounts</button>
+        </div>
+      </div>
+      <p class="accounts-lead" id="accounts-lead">Reading the accounts switched on in CodexBar.</p>
+      <div class="account-grid" id="account-grid"></div>
     </div>
     <div class="chart-card" id="sec-models" data-card="model-chart">
       <h2><span class="card-caret">&#9656;</span>By Model</h2>
-      <p class="chart-gap-note"></p>
+      <p class="chart-gap-note" data-gap="tokens"></p>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
     <div class="chart-card" id="sec-projects" data-card="project-chart">
       <h2><span class="card-caret">&#9656;</span>Top Projects by Tokens</h2>
-      <p class="chart-gap-note"></p>
+      <p class="chart-gap-note" data-gap="project"></p>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-subagents" data-card="subagent-chart">
       <h2><span class="card-caret">&#9656;</span><span id="subagent-chart-title">Subagent Tokens by Type</span></h2>
-      <p class="chart-gap-note"></p>
+      <p class="chart-gap-note" data-gap="project"></p>
       <div class="chart-wrap"><canvas id="chart-subagent"></canvas></div>
     </div>
   </div>
@@ -1128,9 +1128,34 @@ function isDefaultModelSelection(allModels) {
   return allModels.every(m => selectedModels.has(m));
 }
 
+function accountChartRows() {
+  const rows = [];
+  for (const provider of (lastAccounts && lastAccounts.providers) || []) {
+    for (const row of provider.chart_rows || []) rows.push(row);
+  }
+  return rows;
+}
+
+function accountModelCosts() {
+  const rows = [];
+  for (const provider of (lastAccounts && lastAccounts.providers) || []) {
+    for (const row of provider.model_costs || []) rows.push(row);
+  }
+  return rows;
+}
+
+function accountModelNames() {
+  const names = new Set();
+  accountChartRows().forEach(row => { if (row.model) names.add(row.model); });
+  accountModelCosts().forEach(row => { if (row.model) names.add(row.model); });
+  return [...names];
+}
+
 function buildFilterUI(allModels) {
-  allModelsList = [...allModels];
-  selectedModels = readURLModels(allModels);
+  const extras = accountModelNames().filter(m => !allModels.includes(m));
+  const combined = allModels.concat(extras);
+  allModelsList = [...combined];
+  selectedModels = readURLModels(combined);
   const sorted = sortedModels(allModels);
   const anthropic = sorted.filter(m => isAnthropicModel(m));
   const other     = sorted.filter(m => !isAnthropicModel(m));
@@ -1289,12 +1314,21 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range
+  // Filter daily rows by model + date range. When the DeepSeek website total
+  // is loaded, leave the smaller local DeepSeek log out so it is not added twice.
+  const websiteDeepseek = accountChartRows().some(r => r.provider === 'deepseek');
   const filteredDaily = rawData.daily_by_model.filter(r =>
+    !(websiteDeepseek && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
+  for (const r of accountChartRows()) {
+    if (!selectedModels.has(r.model)) continue;
+    if (start && r.day < start) continue;
+    if (end && r.day > end) continue;
+    filteredDaily.push(r);
+  }
 
-  // Daily chart: aggregate by day
+  // Daily chart: aggregate by day. Account rows already carry the provider's own cost.
   const dailyMap = {};
   for (const r of filteredDaily) {
     if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
@@ -1303,12 +1337,15 @@ function applyFilter() {
     d.output         += r.output;
     d.cache_read     += r.cache_read;
     d.cache_creation += r.cache_creation;
-    d.cost           += calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation);
+    d.cost           += (typeof r.cost === 'number')
+      ? r.cost
+      : calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation);
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
   // Hourly rows (UTC hour) — used for DeepSeek peak-aware model costs + hourly chart
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
+    !(websiteDeepseek && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
 
@@ -1322,6 +1359,16 @@ function applyFilter() {
     m.cache_read     += r.cache_read;
     m.cache_creation += r.cache_creation;
     m.turns          += r.turns;
+    if (typeof r.cost === 'number') {
+      m.cost += r.cost;
+      m._costFromHourly = true;
+    }
+  }
+  for (const row of accountModelCosts()) {
+    if (!selectedModels.has(row.model)) continue;
+    if (!modelMap[row.model]) modelMap[row.model] = { model: row.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: true };
+    modelMap[row.model].cost += row.cost || 0;
+    modelMap[row.model]._costFromHourly = true;
   }
   for (const r of hourlySrc) {
     if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
@@ -1436,7 +1483,7 @@ function applyFilter() {
   renderStats(totals);
   renderDailyChart(daily);
   renderHourlyChart(hourlyAgg);
-  renderModelChart(byModel);
+  renderModelChart(byModel.filter(m => (m.input + m.output + m.cache_read + m.cache_creation) > 0));
   renderProjectChart(byProject);
   renderSubagentChart(byAgentType);
   lastFilteredDispatches = filteredDispatches;
@@ -2362,30 +2409,36 @@ function accountHasProjectBreakdown(provider, models) {
   }
 }
 
-function chartGapNote() {
+function chartGapNote(kind) {
   const providers = (lastAccounts && lastAccounts.providers) || [];
-  if (!allModelsList.length || !providers.length) return '';
+  if (!providers.length) return '';
   const missing = [];
-  let deepseekPartial = false;
   providers.forEach(provider => {
     if (!provider || provider.error) return;
-    if (accountHasProjectBreakdown(provider, allModelsList)) return;
-    if (provider.provider === 'deepseek') {
-      missing.push('DeepSeek website total');
-      deepseekPartial = allModelsList.some(m => String(m || '').toLowerCase().includes('deepseek'));
-      return;
-    }
-    missing.push(provider.account ? (provider.name + ' (' + provider.account + ')') : (provider.name || provider.provider));
+    if (provider.provider !== 'openrouter' && provider.provider !== 'mistral' && provider.provider !== 'deepseek') return;
+    const hasRows = (provider.chart_rows || []).length || (provider.model_costs || []).length;
+    if (kind === 'tokens' && hasRows) return;
+    const label = provider.provider === 'deepseek'
+      ? 'DeepSeek website total'
+      : (provider.account ? (provider.name + ' (' + provider.account + ')') : (provider.name || provider.provider));
+    missing.push(label);
   });
-  if (!missing.length) return '';
-  let text = 'Not included: ' + missing.join(', ') + '. Those only have an account total in CodexBar, not a project breakdown.';
-  if (deepseekPartial) text += ' DeepSeek calls saved on this Mac are still shown.';
-  return text;
+  if (!missing.length) {
+    if (kind === 'tokens' && providers.some(p => p.provider === 'deepseek' && (p.model_costs || []).length)) {
+      return 'DeepSeek is one daily total here. Each DeepSeek model’s spend is in Cost by Model.';
+    }
+    return '';
+  }
+  if (kind === 'project') {
+    return 'Not included: ' + missing.join(', ') + '. Those accounts are in the daily and model charts when CodexBar has the numbers, but not by hour or project.';
+  }
+  return 'Not included: ' + missing.join(', ') + '. CodexBar did not provide a daily or per-model breakdown for those.';
 }
 
 function updateChartGapNotes() {
-  const text = chartGapNote();
-  document.querySelectorAll('.chart-gap-note').forEach(el => { el.textContent = text; });
+  document.querySelectorAll('.chart-gap-note').forEach(el => {
+    el.textContent = chartGapNote(el.dataset.gap || 'project');
+  });
 }
 
 function formatAccountValue(value, unit) {
@@ -2456,7 +2509,13 @@ function renderAccounts(payload) {
     const note = provider.note ? '<div class="account-note">' + esc(provider.note) + '</div>' : '';
     return '<article class="account-card"><h3>' + esc(provider.name || provider.provider || 'Account') + '</h3><div class="account-sub">' + esc(bits.join(' · ')) + '</div>' + extra + error + windows + pace + details + note + '</article>';
   }).join('');
-  updateChartGapNotes();
+  if (rawData) {
+    const added = accountModelNames().filter(m => !allModelsList.includes(m));
+    if (added.length) buildFilterUI(rawData.all_models);
+    applyFilter();
+  } else {
+    updateChartGapNotes();
+  }
 }
 
 function scheduleAccountsPoll(ms) {

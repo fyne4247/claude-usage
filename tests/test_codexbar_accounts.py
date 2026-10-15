@@ -82,7 +82,7 @@ class NormalizeTests(unittest.TestCase):
             },
         })
         self.assertIn("website total", item["note"])
-        self.assertIn("not a second bill", item["note"])
+        self.assertIn("not counted twice", item["note"])
         self.assertEqual(item["details"][0]["chart"]["points"][1]["value"], 12)
 
     def test_drops_uuid_organization_and_ignores_secret_fields(self):
@@ -124,9 +124,51 @@ class NormalizeTests(unittest.TestCase):
         })
         self.assertEqual(item["windows"][0]["label"], "Monthly Plan")
         blob = json.dumps(item)
-        self.assertNotIn("secret-model", blob)
         self.assertNotIn("inputTokens", blob)
         self.assertIn("40.33", blob)
+        self.assertEqual(item["chart_rows"][0]["model"], "secret-model")
+        self.assertEqual(item["chart_rows"][0]["input"], 0)
+        self.assertEqual(item["chart_rows"][1]["model"], "mistral (account)")
+        self.assertEqual(item["chart_rows"][1]["input"], 999)
+
+    def test_deepseek_daily_total_and_model_spend(self):
+        item = accounts.normalize_provider({
+            "provider": "deepseek",
+            "source": "web",
+            "usage": {"details": [
+                {"title": "Usage", "chart": {"title": "Daily tokens", "unit": "tokens", "points": [
+                    {"label": "2026-10-13", "value": 1000},
+                    {"label": "2026-10-14", "value": 50},
+                ]}},
+                {"title": "Spend", "rows": [
+                    {"label": "deepseek-flash", "value": "$2.50"},
+                    {"label": "deepseek-v4-pro", "value": "$0.0000"},
+                ], "chart": {"title": "Daily cost", "unit": "USD", "points": [
+                    {"label": "2026-10-13", "value": 2.5},
+                ]}},
+            ]},
+        })
+        self.assertEqual(item["chart_rows"][0]["model"], "deepseek (account)")
+        self.assertEqual(item["chart_rows"][0]["input"], 1000)
+        self.assertEqual(item["chart_rows"][0]["cost"], 2.5)
+        self.assertEqual(item["model_costs"], [{"model": "deepseek-flash", "cost": 2.5, "provider": "deepseek"}])
+
+    def test_openrouter_activity_groups_days_without_keeping_the_key(self):
+        rows = accounts.parse_openrouter_activity([
+            {"data": [
+                {"date": "2026-10-13", "model": "openai/gpt-5.6", "endpoint_id": "a",
+                 "prompt_tokens": 10, "completion_tokens": 4, "requests": 2, "usage": 0.5},
+                {"date": "2026-10-13", "model": "openai/gpt-5.6", "endpoint_id": "a",
+                 "prompt_tokens": 10, "completion_tokens": 4, "requests": 2, "usage": 0.5},
+                {"date": "2026-10-13", "model": "x-ai/grok-4", "endpoint_id": "b",
+                 "prompt_tokens": 3, "completion_tokens": 1, "requests": 1, "usage": 0.2},
+            ]},
+            {"data": []},
+        ], "2026-10-14")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["input"], 10)
+        self.assertEqual(rows[1]["model"], "x-ai/grok-4")
+        self.assertNotIn("sk-or", json.dumps(rows))
 
     def test_error_payload_stays_short(self):
         item = accounts.normalize_provider({

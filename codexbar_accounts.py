@@ -11,7 +11,8 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config" / "codexbar" / "config.json"
@@ -23,10 +24,9 @@ CACHE_TTL_SECONDS = 180
 # same login. Those local calls are a subset of the website total, so the
 # dashboard must not add the two dollar amounts together.
 DEEPSEEK_OVERLAP_NOTE = (
-    "This is the DeepSeek website total, from the same site login CodexBar uses. "
-    "Charts lower on the page still estimate DeepSeek calls that Claude Code saved "
-    "on this Mac. Those calls are already inside this website total, so they are "
-    "not a second bill."
+    "The daily and model charts use this website total. DeepSeek calls saved by "
+    "Claude Code are left out of those charts so the same usage is not counted twice. "
+    "The website total is not split by project."
 )
 
 DISPLAY_NAMES = {
@@ -83,11 +83,7 @@ def find_codexbar():
 def enabled_provider_ids(config=None, config_path=None):
     """Provider ids switched on in CodexBar. Token values are never returned."""
     if config is None:
-        path = Path(config_path) if config_path else CONFIG_PATH
-        try:
-            config = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
+        config = _read_config(config_path)
     ids = []
     for provider in config.get("providers") or []:
         if not isinstance(provider, dict):
@@ -181,6 +177,195 @@ def _mistral_block(usage):
     }
 
 
+def _num(value):
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return value
+    return 0
+
+
+def _money(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("$", "").replace(",", "").split("·")[0].strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _chart_row(day, model, provider, input_tokens=0, output_tokens=0, cache_read=0, cost=0, turns=0):
+    return {
+        "day": day,
+        "model": model,
+        "provider": provider,
+        "input": int(input_tokens or 0),
+        "output": int(output_tokens or 0),
+        "cache_read": int(cache_read or 0),
+        "cache_creation": 0,
+        "turns": int(turns or 0),
+        "cost": float(cost or 0),
+    }
+
+
+def mistral_chart_rows(usage):
+    """Per-day, per-model token rows from Mistral's website export."""
+    mistral = usage.get("mistralUsage") if isinstance(usage, dict) else None
+    if not isinstance(mistral, dict):
+        return []
+    rows = []
+    for day in mistral.get("daily") or []:
+        if not isinstance(day, dict) or not day.get("day"):
+            continue
+        models = [m for m in (day.get("models") or []) if isinstance(m, dict) and m.get("name")]
+        if models:
+            for model in models:
+                rows.append(_chart_row(
+                    day["day"], model["name"], "mistral",
+                    model.get("inputTokens"), model.get("outputTokens"),
+                    model.get("cachedTokens"), model.get("cost"),
+                ))
+        else:
+            rows.append(_chart_row(
+                day["day"], "mistral (account)", "mistral",
+                day.get("inputTokens"), day.get("outputTokens"),
+                day.get("cachedTokens"), day.get("cost"),
+            ))
+    return rows
+
+
+def deepseek_chart_parts(usage):
+    """Daily token totals, plus each model's website spend."""
+    if not isinstance(usage, dict):
+        return [], []
+    token_points = {}
+    cost_points = {}
+    model_costs = []
+    for block in usage.get("details") or []:
+        if not isinstance(block, dict):
+            continue
+        chart = block.get("chart") if isinstance(block.get("chart"), dict) else {}
+        title = (chart.get("title") or "").lower()
+        unit = chart.get("unit")
+        if "token" in title or unit == "tokens":
+            for point in chart.get("points") or []:
+                if isinstance(point, dict) and point.get("label") is not None:
+                    token_points[str(point["label"])] = _num(point.get("value"))
+        elif "cost" in title or unit == "USD":
+            for point in chart.get("points") or []:
+                if isinstance(point, dict) and point.get("label") is not None:
+                    cost_points[str(point["label"])] = _num(point.get("value"))
+        if block.get("title") == "Spend":
+            for row in block.get("rows") or []:
+                if not isinstance(row, dict) or not row.get("label"):
+                    continue
+                amount = _money(row.get("value"))
+                if not amount:
+                    continue
+                model_costs.append({
+                    "model": row["label"],
+                    "cost": amount,
+                    "provider": "deepseek",
+                })
+    rows = []
+    for day in sorted(token_points):
+        rows.append(_chart_row(
+            day, "deepseek (account)", "deepseek",
+            input_tokens=token_points[day], cost=cost_points.get(day, 0),
+        ))
+    return rows, model_costs
+
+
+def parse_openrouter_activity(payloads, latest_completed):
+    """Collapse OpenRouter activity rows into one chart row per day and model."""
+    latest = latest_completed
+    cutoff_date = datetime.fromisoformat(latest).date() - timedelta(days=29)
+    cutoff = cutoff_date.isoformat()
+    seen = set()
+    grouped = {}
+    for payload in payloads:
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list):
+            continue
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            raw_date = str(row.get("date") or "")[:10]
+            if len(raw_date) != 10 or raw_date > latest or raw_date < cutoff:
+                continue
+            model = row.get("model_permaslug") or row.get("model") or "openrouter (account)"
+            model = str(model).strip() or "openrouter (account)"
+            identity = (raw_date, model, row.get("endpoint_id"), row.get("provider_name"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            bucket = grouped.setdefault((raw_date, model), {
+                "input": 0, "output": 0, "cost": 0.0, "turns": 0,
+            })
+            bucket["input"] += int(_num(row.get("prompt_tokens")))
+            bucket["output"] += int(_num(row.get("completion_tokens")))
+            bucket["turns"] += int(_num(row.get("requests")))
+            bucket["cost"] += _num(row.get("usage")) + _num(row.get("byok_usage_inference"))
+    rows = []
+    for (day, model), bucket in sorted(grouped.items()):
+        rows.append(_chart_row(
+            day, model, "openrouter",
+            bucket["input"], bucket["output"], 0, bucket["cost"], bucket["turns"],
+        ))
+    return rows
+
+
+def fetch_openrouter_activity(token, opener=None):
+    """Ask OpenRouter for the same activity export CodexBar uses. The key stays in memory."""
+    if not token:
+        return []
+    latest = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+    urls = [
+        "https://openrouter.ai/api/v1/activity",
+        "https://openrouter.ai/api/v1/activity?date=" + latest,
+    ]
+    payloads = []
+    open_url = opener or urllib.request.urlopen
+    for url in urls:
+        request = urllib.request.Request(url, headers={
+            "Authorization": "Bearer " + token,
+            "X-Title": "claude-usage",
+        })
+        try:
+            with open_url(request, timeout=20) as response:
+                payloads.append(json.loads(response.read().decode("utf-8")))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return []
+    return parse_openrouter_activity(payloads, latest)
+
+
+def _openrouter_token(config):
+    for provider in (config or {}).get("providers") or []:
+        if not isinstance(provider, dict) or provider.get("id") != "openrouter":
+            continue
+        accounts = ((provider.get("tokenAccounts") or {}).get("accounts")) or []
+        index = (provider.get("tokenAccounts") or {}).get("activeIndex") or 0
+        chosen = None
+        if isinstance(index, int) and 0 <= index < len(accounts):
+            chosen = accounts[index]
+        elif accounts:
+            chosen = accounts[0]
+        if isinstance(chosen, dict):
+            return chosen.get("token") or None
+    return None
+
+
+def _read_config(config_path=None):
+    path = Path(config_path) if config_path else CONFIG_PATH
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def _clean_org(value):
     if not value or not isinstance(value, str):
         return None
@@ -212,6 +397,8 @@ def normalize_provider(raw):
         "windows": [],
         "pace": [],
         "details": [],
+        "chart_rows": [],
+        "model_costs": [],
         "note": DEEPSEEK_OVERLAP_NOTE if provider == "deepseek" else None,
         "error": None,
     }
@@ -261,6 +448,10 @@ def normalize_provider(raw):
     mistral_block = _mistral_block(usage)
     if mistral_block:
         details.append(mistral_block)
+    chart_rows = mistral_chart_rows(usage) if provider == "mistral" else []
+    model_costs = []
+    if provider == "deepseek":
+        chart_rows, model_costs = deepseek_chart_parts(usage)
 
     credits = raw.get("resetCredits") if isinstance(raw.get("resetCredits"), dict) else {}
     available = credits.get("available")
@@ -278,6 +469,8 @@ def normalize_provider(raw):
         "windows": windows,
         "pace": pace,
         "details": details[:5],
+        "chart_rows": chart_rows,
+        "model_costs": model_costs,
     })
     return base
 
@@ -358,7 +551,8 @@ def refresh(config_path=None, cache_path=None, binary=None, timeout=45, lookup=T
     """Ask CodexBar for every switched-on account and save the summary."""
     if binary is None and lookup:
         binary = find_codexbar()
-    provider_ids = enabled_provider_ids(config_path=config_path)
+    config = _read_config(config_path)
+    provider_ids = enabled_provider_ids(config=config)
     if binary is None:
         payload = {
             "fetched_at": now_iso(),
@@ -377,9 +571,13 @@ def refresh(config_path=None, cache_path=None, binary=None, timeout=45, lookup=T
         return payload
 
     providers = []
+    openrouter_token = _openrouter_token(config)
     for provider_id in provider_ids:
         raw = fetch_provider(binary, provider_id, timeout=timeout)
-        providers.append(normalize_provider(raw))
+        item = normalize_provider(raw)
+        if provider_id == "openrouter" and not item.get("error"):
+            item["chart_rows"] = fetch_openrouter_activity(openrouter_token)
+        providers.append(item)
     payload = {"fetched_at": now_iso(), "error": None, "providers": providers}
     write_cache(payload, cache_path=cache_path)
     return payload

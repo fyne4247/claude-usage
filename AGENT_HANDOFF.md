@@ -24,7 +24,7 @@ Local charts estimate DeepSeek calls saved in Claude Code logs. CodexBar's DeepS
 
 ## Chart filter
 
-The dashboard opens with every provider selected. The button label for that state is "All providers". Charts note OpenRouter, Mistral, and the DeepSeek website total when those accounts have no per-project logs.
+The dashboard opens with every provider selected. Account cards sit between the hourly chart and the model/project charts, in two rows of three equal boxes that scroll inside themselves. Mistral, OpenRouter, and DeepSeek daily tokens and model rows are added to the daily and model charts. Local DeepSeek log rows are left out of those charts when the website total is present.
 
 ## NEXT ACTION
 

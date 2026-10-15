@@ -247,6 +247,10 @@ class TestNonBillableModelFallback(unittest.TestCase):
     def test_readurlmodels_defaults_to_every_provider(self):
         self.assertIn("if (!param) return new Set(allModels);", HTML_TEMPLATE)
         self.assertIn("All providers", HTML_TEMPLATE)
+        self.assertLess(HTML_TEMPLATE.find('id="sec-hourly"'), HTML_TEMPLATE.find('id="sec-accounts"'))
+        self.assertLess(HTML_TEMPLATE.find('id="sec-accounts"'), HTML_TEMPLATE.find('id="sec-models"'))
+        self.assertIn("grid-auto-rows: 240px", HTML_TEMPLATE)
+        self.assertIn("height: 240px", HTML_TEMPLATE)
 
 
 class TestDashboardHTTP(unittest.TestCase):
