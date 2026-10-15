@@ -24,7 +24,7 @@ Local charts estimate DeepSeek calls saved in Claude Code logs. CodexBar's DeepS
 
 ## Chart filter
 
-The dashboard opens with every provider selected. Account cards sit between the hourly chart and the model/project charts, in two rows of three equal boxes that scroll inside themselves. The daily token chart and the Total Tokens number include every selected model, including models without a price. Estimated cost is a separate chart. It uses a known price or a cost the account reported. DeepSeek's per-model spend is listed in Cost by Model and is not added again on top of the website daily total. Mistral, OpenRouter, and DeepSeek daily tokens and model rows are added to the daily and model charts. Local DeepSeek log rows are left out only on days the website total already covers. Older DeepSeek days stay in the charts.
+The dashboard opens with every provider selected. Account cards sit between the hourly chart and the model/project charts, in two rows of three equal boxes that scroll inside themselves. The daily token chart and the Total Tokens number include every selected model, including models without a price. Estimated cost is a separate chart. It uses a known price or a cost the account reported. DeepSeek's per-model spend is listed in Cost by Model and is not added again on top of the website daily total. Mistral, OpenRouter, and DeepSeek daily tokens and model rows are added to the daily and model charts. Local DeepSeek log rows are left out only on days the website total already covers. Older DeepSeek days stay in the charts. Cache reads on the cards are Claude, Codex, Grok, and those older DeepSeek days. Cache writes are Claude only. DeepSeek website days stay in Input because the website does not split cache.
 
 ## NEXT ACTION
 

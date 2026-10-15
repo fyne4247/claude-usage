@@ -255,6 +255,8 @@ class TestNonBillableModelFallback(unittest.TestCase):
         self.assertNotIn("are not added into the estimated-cost totals", HTML_TEMPLATE)
         self.assertIn("const sorted = sortedModels(combined);", HTML_TEMPLATE)
         self.assertIn("websiteDeepseekDays.has(r.day)", HTML_TEMPLATE)
+        self.assertIn("Cache writes are Claude only", HTML_TEMPLATE)
+        self.assertIn("Claude, Codex, Grok, older DeepSeek", HTML_TEMPLATE)
         self.assertIn("grid-auto-rows: 240px", HTML_TEMPLATE)
         self.assertIn("height: 240px", HTML_TEMPLATE)
 

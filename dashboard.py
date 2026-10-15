@@ -568,6 +568,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
       <p class="chart-gap-note" data-gap="tokens"></p>
       <p class="chart-scope-note">Every selected model is included, even when it does not have a price.</p>
+      <p class="chart-scope-note">Cache reads include Claude, Codex, Grok, and older DeepSeek days. Cache writes are Claude only. DeepSeek’s website days are one total, so those tokens stay in Input.</p>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-daily-cost" data-card="daily-cost">
@@ -1525,11 +1526,11 @@ function renderStats(t) {
   const stats = [
     { label: 'Sessions',       value: t.sessions.toLocaleString(), sub: rangeLabel },
     { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
-    { label: 'Input Tokens',   value: fmt(t.input),                sub: 'non-cached · ' + rangeLabel },
+    { label: 'Input Tokens',   value: fmt(t.input),                sub: 'excludes counted cache reads · ' + rangeLabel },
     { label: 'Output Tokens',  value: fmt(t.output),               sub: rangeLabel },
     { label: 'Subagent Tokens', value: fmt(t.subagent_tokens || 0), sub: 'included in totals' },
-    { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
-    { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
+    { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'Claude, Codex, Grok, older DeepSeek' },
+    { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'Claude only' },
     { label: 'Total Tokens',   value: fmt(t.input + t.output + t.cache_read + t.cache_creation), sub: 'all selected models · ' + rangeLabel },
     { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'known prices and reported costs · ' + rangeLabel, color: C.green },
   ];
