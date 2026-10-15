@@ -249,6 +249,11 @@ class TestNonBillableModelFallback(unittest.TestCase):
         self.assertIn("All providers", HTML_TEMPLATE)
         self.assertLess(HTML_TEMPLATE.find('id="sec-hourly"'), HTML_TEMPLATE.find('id="sec-accounts"'))
         self.assertLess(HTML_TEMPLATE.find('id="sec-accounts"'), HTML_TEMPLATE.find('id="sec-models"'))
+        self.assertIn('id="chart-daily-cost"', HTML_TEMPLATE)
+        self.assertIn("Total Tokens", HTML_TEMPLATE)
+        self.assertIn("including ones without a price", HTML_TEMPLATE)
+        self.assertNotIn("are not added into the estimated-cost totals", HTML_TEMPLATE)
+        self.assertIn("const sorted = sortedModels(combined);", HTML_TEMPLATE)
         self.assertIn("grid-auto-rows: 240px", HTML_TEMPLATE)
         self.assertIn("height: 240px", HTML_TEMPLATE)
 

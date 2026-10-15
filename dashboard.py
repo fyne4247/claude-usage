@@ -478,7 +478,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .detail-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; }
   .detail-row b { font-weight: 600; text-align: right; }
   .accounts-lead { color: var(--muted); font-size: 12px; margin: -4px 0 12px; }
-  .chart-gap-note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: -6px 0 12px; }
+  .chart-gap-note, .chart-scope-note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: -6px 0 12px; }
   .chart-gap-note:empty { display: none; }
   #accounts-refresh { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
   #accounts-refresh:hover { color: var(--text); border-color: var(--accent); }
@@ -538,7 +538,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       Graphs <span class="jump-caret">&#9662;</span>
     </button>
     <div class="jump-panel">
-      <button class="jump-link" data-target="sec-daily">Daily</button>
+      <button class="jump-link" data-target="sec-daily">Daily tokens</button>
+      <button class="jump-link" data-target="sec-daily-cost">Daily cost</button>
       <button class="jump-link" data-target="sec-hourly">Distribution</button>
       <button class="jump-link" data-target="sec-models">By Model</button>
       <button class="jump-link" data-target="sec-projects">Top Projects</button>
@@ -566,7 +567,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="chart-card wide" id="sec-daily" data-card="daily">
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
       <p class="chart-gap-note" data-gap="tokens"></p>
+      <p class="chart-scope-note">Every selected model is included, even when it does not have a price.</p>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
+    </div>
+    <div class="chart-card wide" id="sec-daily-cost" data-card="daily-cost">
+      <h2><span class="card-caret">&#9656;</span><span id="daily-cost-title">Daily Estimated Cost</span></h2>
+      <p class="chart-scope-note">Only models with a known price, or a cost reported by the account. Models without a price stay in the token chart and the totals above.</p>
+      <div class="chart-wrap"><canvas id="chart-daily-cost"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-hourly" data-card="hourly">
       <div class="chart-header">
@@ -690,7 +697,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. Account cards come from CodexBar and are not added into the estimated-cost totals. DeepSeek's website total already includes the DeepSeek calls in the charts, so those two figures are not an extra bill.</p>
+    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. The token chart and Total Tokens include every selected model, including ones without a price. Estimated cost includes models with a known price and costs the accounts report. DeepSeek's website total already includes the DeepSeek calls from Claude Code, so the local DeepSeek log is left out of the daily charts when that website total is loaded.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -992,7 +999,7 @@ Chart.defaults.plugins.tooltip.callbacks.labelColor = (ctx) => {
 // series the user toggled off. We track hidden series by label per chart and
 // reapply on rebuild: dataset charts via `dataset.hidden`, the doughnut via
 // per-slice data visibility (see applyModelHidden).
-const hiddenSeries = { daily: new Set(), hourly: new Set(), project: new Set(), model: new Set(), subagent: new Set() };
+const hiddenSeries = { daily: new Set(), cost: new Set(), hourly: new Set(), project: new Set(), model: new Set(), subagent: new Set() };
 function legendToggle(key) {
   return (e, item, legend) => {
     const ci = legend.chart;
@@ -1156,7 +1163,7 @@ function buildFilterUI(allModels) {
   const combined = allModels.concat(extras);
   allModelsList = [...combined];
   selectedModels = readURLModels(combined);
-  const sorted = sortedModels(allModels);
+  const sorted = sortedModels(combined);
   const anthropic = sorted.filter(m => isAnthropicModel(m));
   const other     = sorted.filter(m => !isAnthropicModel(m));
   const rowHTML = m => {
@@ -1364,11 +1371,20 @@ function applyFilter() {
       m._costFromHourly = true;
     }
   }
+  // Spend-by-model rows are a split of a provider daily total that is already
+  // in the chart. Keep them in the cost table, and leave them out of Est. Cost
+  // so the same dollars are not added twice.
+  const dailyCostByProvider = {};
+  for (const r of accountChartRows()) {
+    if (typeof r.cost !== 'number') continue;
+    dailyCostByProvider[r.provider] = (dailyCostByProvider[r.provider] || 0) + r.cost;
+  }
   for (const row of accountModelCosts()) {
     if (!selectedModels.has(row.model)) continue;
     if (!modelMap[row.model]) modelMap[row.model] = { model: row.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: true };
     modelMap[row.model].cost += row.cost || 0;
     modelMap[row.model]._costFromHourly = true;
+    if ((dailyCostByProvider[row.provider] || 0) > 0) modelMap[row.model]._costBreakdown = true;
   }
   for (const r of hourlySrc) {
     if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
@@ -1442,7 +1458,7 @@ function applyFilter() {
     output:         byModel.reduce((s, m) => s + m.output, 0),
     cache_read:     byModel.reduce((s, m) => s + m.cache_read, 0),
     cache_creation: byModel.reduce((s, m) => s + m.cache_creation, 0),
-    cost:           byModel.reduce((s, m) => s + (m.cost || 0), 0),
+    cost:           byModel.reduce((s, m) => s + (m._costBreakdown ? 0 : (m.cost || 0)), 0),
     subagent_tokens: (rawData.subagent_by_type || [])
       .filter(r => selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end))
       .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
@@ -1477,11 +1493,13 @@ function applyFilter() {
 
   // Update daily chart title
   document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + RANGE_LABELS[selectedRange];
+  document.getElementById('daily-cost-title').textContent = 'Daily Estimated Cost \u2014 ' + RANGE_LABELS[selectedRange];
   document.getElementById('hourly-chart-title').textContent = 'Average Hourly Distribution \u2014 ' + RANGE_LABELS[selectedRange];
   document.getElementById('subagent-chart-title').textContent = 'Subagent Tokens by Type \u2014 ' + RANGE_LABELS[selectedRange];
 
   renderStats(totals);
   renderDailyChart(daily);
+  renderDailyCostChart(daily);
   renderHourlyChart(hourlyAgg);
   renderModelChart(byModel.filter(m => (m.input + m.output + m.cache_read + m.cache_creation) > 0));
   renderProjectChart(byProject);
@@ -1510,7 +1528,8 @@ function renderStats(t) {
     { label: 'Subagent Tokens', value: fmt(t.subagent_tokens || 0), sub: 'included in totals' },
     { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
     { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
-    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'known-price models · Standard short-context API · Sep 2026', color: C.green },
+    { label: 'Total Tokens',   value: fmt(t.input + t.output + t.cache_read + t.cache_creation), sub: 'all selected models · ' + rangeLabel },
+    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'known prices and reported costs · ' + rangeLabel, color: C.green },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -1642,24 +1661,45 @@ function renderDailyChart(daily) {
         { label: 'Output',         hidden: hiddenSeries.daily.has('Output'),         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         hoverBackgroundColor: TOKEN_HOVER.output,         stack: 'io',    yAxisID: 'y1' },
         { label: 'Cache Read',     hidden: hiddenSeries.daily.has('Cache Read'),     data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     hoverBackgroundColor: TOKEN_HOVER.cache_read,     stack: 'cache', yAxisID: 'y' },
         { label: 'Cache Creation', hidden: hiddenSeries.daily.has('Cache Creation'), data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, hoverBackgroundColor: TOKEN_HOVER.cache_creation, stack: 'cache', yAxisID: 'y' },
-        { type: 'line', label: 'Est. Cost', hidden: hiddenSeries.daily.has('Est. Cost'), data: daily.map(d => d.cost), borderColor: C.accent, backgroundColor: 'transparent', pointBackgroundColor: C.accent, pointRadius: 3, tension: 0.3, yAxisID: 'y2' },
       ]
     },
     options: {
       responsive: true, maintainAspectRatio: false, resizeDelay: 150,
       plugins: {
         legend: { onClick: legendToggle('daily'), labels: { color: C.axis, boxWidth: 12 } },
-        tooltip: { callbacks: {
-          label: item => item.dataset.label === 'Est. Cost'
-            ? ` Est. Cost: ${fmtCost(item.raw)}`
-            : ` ${item.dataset.label}: ${fmt(item.raw)}`
-        }}
+        tooltip: { callbacks: { label: item => ` ${item.dataset.label}: ${fmt(item.raw)}` } }
       },
       scales: {
         x:  { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
         y:  { position: 'left',  ticks: { color: C.green,  callback: v => fmt(v) },         grid: { color: C.border },          title: { display: true, text: 'Cache',         color: C.green } },
         y1: { position: 'right', ticks: { color: C.blue,   callback: v => fmt(v) },         grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: C.blue } },
-        y2: { position: 'right', ticks: { color: C.accent, callback: v => '$' + v.toFixed(2) }, grid: { drawOnChartArea: false }, title: { display: true, text: 'Est. Cost', color: C.accent }, offset: true },
+      }
+    }
+  });
+}
+
+function renderDailyCostChart(daily) {
+  const canvas = document.getElementById('chart-daily-cost');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (charts.cost) charts.cost.destroy();
+  charts.cost = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: daily.map(d => d.day),
+      datasets: [
+        { label: 'Est. Cost', hidden: hiddenSeries.cost.has('Est. Cost'), data: daily.map(d => d.cost), borderColor: C.accent, backgroundColor: 'transparent', pointBackgroundColor: C.accent, pointRadius: 3, tension: 0.3 },
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, resizeDelay: 150,
+      plugins: {
+        legend: { onClick: legendToggle('cost'), labels: { color: C.axis, boxWidth: 12 } },
+        tooltip: { callbacks: { label: item => ` Est. Cost: ${fmtCost(item.raw)}` } }
+      },
+      scales: {
+        x: { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
+        y: { beginAtZero: true, ticks: { color: C.accent, callback: v => '$' + Number(v).toFixed(2) }, grid: { color: C.border }, title: { display: true, text: 'Est. Cost', color: C.accent } },
       }
     }
   });
@@ -1909,7 +1949,8 @@ function renderModelCostTable(byModel) {
   const shown = sorted.slice(0, shownCount(modelLimit, sorted.length));
   document.getElementById('model-cost-body').innerHTML = shown.map(m => {
     const cost = modelEstCost(m);
-    const costCell = isBillable(m.model)
+    // A reported account cost is real even when we have no price table for the model.
+    const costCell = (isBillable(m.model) || cost)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     return `<tr>
@@ -2383,8 +2424,9 @@ function initSectionNav() {
 }
 
 // ── CodexBar accounts ───────────────────────────────────────────────────────
-// Quotas and balances come from the CodexBar app. They stay off the estimated
-// cost charts so a website total is not added on top of local log estimates.
+// Quotas and balances come from the CodexBar app. Reported account spend is
+// included in the cost chart. Local DeepSeek rows are skipped when the website
+// total is present so that spend is not counted twice.
 let accountsPoll = null;
 
 function meterClass(percent) {
