@@ -478,6 +478,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .detail-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; }
   .detail-row b { font-weight: 600; text-align: right; }
   .accounts-lead { color: var(--muted); font-size: 12px; margin: -4px 0 12px; }
+  .chart-gap-note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: -6px 0 12px; }
+  .chart-gap-note:empty { display: none; }
   #accounts-refresh { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
   #accounts-refresh:hover { color: var(--text); border-color: var(--accent); }
   #accounts-refresh:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -573,6 +575,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="charts-grid">
     <div class="chart-card wide" id="sec-daily" data-card="daily">
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
+      <p class="chart-gap-note"></p>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-hourly" data-card="hourly">
@@ -587,18 +590,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
+      <p class="chart-gap-note"></p>
       <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
     </div>
     <div class="chart-card" id="sec-models" data-card="model-chart">
       <h2><span class="card-caret">&#9656;</span>By Model</h2>
+      <p class="chart-gap-note"></p>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
     <div class="chart-card" id="sec-projects" data-card="project-chart">
       <h2><span class="card-caret">&#9656;</span>Top Projects by Tokens</h2>
+      <p class="chart-gap-note"></p>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-subagents" data-card="subagent-chart">
       <h2><span class="card-caret">&#9656;</span><span id="subagent-chart-title">Subagent Tokens by Type</span></h2>
+      <p class="chart-gap-note"></p>
       <div class="chart-wrap"><canvas id="chart-subagent"></canvas></div>
     </div>
   </div>
@@ -1110,21 +1117,15 @@ function shortModelName(m) {
 
 function readURLModels(allModels) {
   const param = new URLSearchParams(window.location.search).get('models');
-  if (!param) {
-    const billable = allModels.filter(m => isBillable(m));
-    // Fallback: if the user only has non-billable / unknown models (e.g. all
-    // local-LLM runs), default to all models so the dashboard isn't blank.
-    return new Set(billable.length ? billable : allModels);
-  }
+  // No saved choice: start with every provider, not only Anthropic.
+  if (!param) return new Set(allModels);
   const fromURL = new Set(param.split(',').map(s => s.trim()).filter(Boolean));
   return new Set(allModels.filter(m => fromURL.has(m)));
 }
 
 function isDefaultModelSelection(allModels) {
-  const billable = allModels.filter(m => isBillable(m));
-  const expected = billable.length ? billable : allModels;
-  if (selectedModels.size !== expected.length) return false;
-  return expected.every(m => selectedModels.has(m));
+  if (selectedModels.size !== allModels.length) return false;
+  return allModels.every(m => selectedModels.has(m));
 }
 
 function buildFilterUI(allModels) {
@@ -1158,24 +1159,25 @@ function buildFilterUI(allModels) {
 }
 
 // Collapsed trigger text, in priority order:
-//   "All models"     — everything selected
+//   "All providers"  — everything selected (the default on open)
 //   "No models"      — nothing selected
-//   "All Anthropic"  — every Anthropic model (opus/sonnet/haiku/mythos/fable)
-//                      selected and no other provider; "+N" if some others too
+//   "All Anthropic"  — every Anthropic model selected and nothing else
+//   "All Anthropic +N" — every Anthropic model plus some others
 //   "Fable 5, Opus 4.7 +5" — otherwise, first two names + overflow count
 function updateModelTriggerLabel() {
   const labelEl = document.getElementById('model-trigger-label');
   if (!labelEl) return;
   const n = selectedModels.size;
   if (n === 0)                    { labelEl.textContent = 'No models';  return; }
-  if (n === allModelsList.length) { labelEl.textContent = 'All models'; return; }
-  const anthropic = allModelsList.filter(m => isBillable(m));
-  const others    = allModelsList.filter(m => !isBillable(m));
+  if (n === allModelsList.length) { labelEl.textContent = 'All providers'; return; }
+  const anthropic = allModelsList.filter(m => isAnthropicModel(m));
+  const others    = allModelsList.filter(m => !isAnthropicModel(m));
   if (anthropic.length && anthropic.every(m => selectedModels.has(m))) {
-    // n < total (handled above), so when others exist at least one is unselected.
     const otherSel = others.filter(m => selectedModels.has(m)).length;
-    labelEl.textContent = otherSel ? 'All Anthropic +' + otherSel : 'All Anthropic';
-    return;
+    if (!otherSel || otherSel < others.length) {
+      labelEl.textContent = otherSel ? 'All Anthropic +' + otherSel : 'All Anthropic';
+      return;
+    }
   }
   const chosen = sortedModels(allModelsList).filter(m => selectedModels.has(m));
   const shown = chosen.slice(0, 2).map(shortModelName);
@@ -1447,6 +1449,7 @@ function applyFilter() {
   renderModelCostTable(lastByModel);
   renderProjectCostTable(lastByProject);
   renderProjectBranchCostTable(lastByProjectBranch);
+  updateChartGapNotes();
 }
 
 // ── Renderers ──────────────────────────────────────────────────────────────
@@ -2344,6 +2347,47 @@ function meterClass(percent) {
   return 'meter';
 }
 
+let lastAccounts = null;
+
+// Codex, Claude, and Grok have local session logs, so their charts can be split
+// by project. OpenRouter, Mistral, and the DeepSeek website total cannot.
+function accountHasProjectBreakdown(provider, models) {
+  const has = (fn) => models.some(m => fn(String(m || '').toLowerCase()));
+  switch (provider && provider.provider) {
+    case 'claude': return has(m => m.includes('claude'));
+    case 'codex': return has(m => m.includes('gpt-') || m.includes('codex'));
+    case 'grok': return has(m => m.includes('grok'));
+    case 'mistral': return has(m => m.includes('mistral'));
+    default: return false;
+  }
+}
+
+function chartGapNote() {
+  const providers = (lastAccounts && lastAccounts.providers) || [];
+  if (!allModelsList.length || !providers.length) return '';
+  const missing = [];
+  let deepseekPartial = false;
+  providers.forEach(provider => {
+    if (!provider || provider.error) return;
+    if (accountHasProjectBreakdown(provider, allModelsList)) return;
+    if (provider.provider === 'deepseek') {
+      missing.push('DeepSeek website total');
+      deepseekPartial = allModelsList.some(m => String(m || '').toLowerCase().includes('deepseek'));
+      return;
+    }
+    missing.push(provider.account ? (provider.name + ' (' + provider.account + ')') : (provider.name || provider.provider));
+  });
+  if (!missing.length) return '';
+  let text = 'Not included: ' + missing.join(', ') + '. Those only have an account total in CodexBar, not a project breakdown.';
+  if (deepseekPartial) text += ' DeepSeek calls saved on this Mac are still shown.';
+  return text;
+}
+
+function updateChartGapNotes() {
+  const text = chartGapNote();
+  document.querySelectorAll('.chart-gap-note').forEach(el => { el.textContent = text; });
+}
+
 function formatAccountValue(value, unit) {
   if (value == null || value === '') return '';
   if (unit === 'USD' && typeof value === 'number') return '$' + value.toFixed(2);
@@ -2352,6 +2396,7 @@ function formatAccountValue(value, unit) {
 }
 
 function renderAccounts(payload) {
+  lastAccounts = payload || null;
   const lead = document.getElementById('accounts-lead');
   const grid = document.getElementById('account-grid');
   if (!lead || !grid) return;
@@ -2359,6 +2404,7 @@ function renderAccounts(payload) {
   if (payload && payload.error && !providers.length) {
     lead.textContent = payload.error;
     grid.innerHTML = '';
+    updateChartGapNotes();
     return;
   }
   if (!providers.length) {
@@ -2366,6 +2412,7 @@ function renderAccounts(payload) {
       ? 'Asking CodexBar for the accounts you have switched on…'
       : 'No CodexBar accounts yet.';
     grid.innerHTML = '';
+    updateChartGapNotes();
     return;
   }
   const when = payload.fetched_at ? new Date(payload.fetched_at).toLocaleString() : '';
@@ -2409,6 +2456,7 @@ function renderAccounts(payload) {
     const note = provider.note ? '<div class="account-note">' + esc(provider.note) + '</div>' : '';
     return '<article class="account-card"><h3>' + esc(provider.name || provider.provider || 'Account') + '</h3><div class="account-sub">' + esc(bits.join(' · ')) + '</div>' + extra + error + windows + pace + details + note + '</article>';
   }).join('');
+  updateChartGapNotes();
 }
 
 function scheduleAccountsPoll(ms) {

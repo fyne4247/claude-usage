@@ -22,6 +22,10 @@ Latest release is v1.5.5. `origin/DEV` after that tag is only a maintainer note 
 
 Local charts estimate DeepSeek calls saved in Claude Code logs. CodexBar's DeepSeek card is the website total for the same login. The local calls are a subset of that website total. The two dollar amounts are shown separately and are not added together.
 
+## Chart filter
+
+The dashboard opens with every provider selected. The button label for that state is "All providers". Charts note OpenRouter, Mistral, and the DeepSeek website total when those accounts have no per-project logs.
+
 ## NEXT ACTION
 
 If the dashboard accounts are stale, run `claude-usage accounts` from this checkout. Do not unpin the Homebrew formula unless the shim is updated again afterward.

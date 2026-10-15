@@ -241,14 +241,12 @@ class TestMixedNullAndEmptyModel(unittest.TestCase):
 
 
 class TestNonBillableModelFallback(unittest.TestCase):
-    """Regression: when the user has only non-billable models (e.g. gemma, glm,
-    local LLMs) — or all turns lack a model field — the default model selection
-    must fall back to ALL models so the dashboard isn't blank."""
+    """The dashboard opens with every provider selected, including models that
+    have no published price. A saved ?models= link can still narrow the view."""
 
-    def test_readurlmodels_fallback_in_html_template(self):
-        # The fallback logic is JS; we assert the source contains the guard so
-        # a future refactor doesn't silently remove it.
-        self.assertIn("billable.length ? billable : allModels", HTML_TEMPLATE)
+    def test_readurlmodels_defaults_to_every_provider(self):
+        self.assertIn("if (!param) return new Set(allModels);", HTML_TEMPLATE)
+        self.assertIn("All providers", HTML_TEMPLATE)
 
 
 class TestDashboardHTTP(unittest.TestCase):
