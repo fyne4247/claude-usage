@@ -12,12 +12,15 @@ import os
 import sys
 import sqlite3
 from pathlib import Path
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 
-from scanner import VERSION
+from scanner import VERSION, CODEX_DIR, GROK_DIR
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
+# Pricing as of September 2026 — Anthropic, DeepSeek, OpenAI, and xAI API estimates
+# (per 1M tokens; OpenAI uses current Standard short-context rates).
+# DeepSeek: https://api-docs.deepseek.com/quick_start/pricing/
 PRICING = {
     # Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
     # (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
@@ -33,7 +36,75 @@ PRICING = {
     "claude-haiku-4-7":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
     "claude-haiku-4-6":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
     "claude-haiku-4-5":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
+    # DeepSeek V4 — cache miss = input, cache hit = cache_read.
+    # No separate cache-write rate; map cache_write to cache-miss (input).
+    # Peak-valley: 2× all items during peak hours (see deepseek_is_peak).
+    "deepseek-v4-pro":   {"input": 0.435,  "output": 0.87, "cache_read": 0.003625, "cache_write": 0.435},
+    "deepseek-v4-flash": {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
+    # Legacy names (deprecated 2026-07-24) → flash rates.
+    "deepseek-chat":     {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
+    "deepseek-reasoner": {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
+    # OpenAI current Standard short-context rates (September 2026).
+    "gpt-6-astra":       {"input": 10.00,  "output": 50.00, "cache_read": 1.00,  "cache_write": 12.50},
+    "gpt-5.6-sol":       {"input": 4.00,   "output": 20.00, "cache_read": 0.40,  "cache_write": 5.00},
+    "gpt-5.6-terra":     {"input": 2.00,   "output": 12.00, "cache_read": 0.20,  "cache_write": 2.50},
+    "gpt-5.6-luna":      {"input": 0.20,   "output":  1.20, "cache_read": 0.02,  "cache_write": 0.25},
+    "gpt-5.5":           {"input": 5.00,   "output": 30.00, "cache_read": 0.50,  "cache_write": 0.00},
+    "gpt-5.4":           {"input": 2.50,   "output": 15.00, "cache_read": 0.25,  "cache_write": 0.00},
+    "gpt-5.4-mini":      {"input": 0.75,   "output":  4.50, "cache_read": 0.075, "cache_write": 0.00},
+    # xAI current API-equivalent estimates for Grok Build local usage.
+    "grok-4.5":          {"input": 2.00,   "output":  6.00, "cache_read": 0.30, "cache_write": 0.00},
+    "grok-build-0.1":    {"input": 1.00,   "output":  2.00, "cache_read": 0.20, "cache_write": 0.00},
 }
+
+# DeepSeek peak hours (UTC): 01:00–04:00 and 06:00–10:00 → 2× regular rates.
+# Eastern (America/New_York) equivalents:
+#   EST (UTC−5): 20:00–23:00 and 01:00–05:00
+#   EDT (UTC−4): 21:00–00:00 and 02:00–06:00
+DEEPSEEK_PEAK_UTC_HOURS = frozenset({1, 2, 3, 6, 7, 8, 9})
+DEEPSEEK_PEAK_MULTIPLIER = 2.0
+
+
+def is_deepseek_model(model):
+    return bool(model) and "deepseek" in model.lower()
+
+
+def parse_utc_hour(timestamp):
+    """Extract UTC hour (0–23) from an ISO-8601 timestamp, or None."""
+    if timestamp is None:
+        return None
+    if isinstance(timestamp, int):
+        return timestamp if 0 <= timestamp <= 23 else None
+    s = str(timestamp).strip()
+    if not s:
+        return None
+    # Fast path: ISO strings store hour at positions 11–12 ("2026-07-22T21:39:20Z")
+    if len(s) >= 13 and s[10] in ("T", " "):
+        try:
+            return int(s[11:13])
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).hour
+    except Exception:
+        return None
+
+
+def deepseek_is_peak(timestamp=None, hour_utc=None):
+    """True when the timestamp falls in DeepSeek peak hours (UTC).
+
+    Peak windows (half-open): [01:00, 04:00) and [06:00, 10:00) UTC.
+    Eastern: EST 8–11pm + 1–5am; EDT 9pm–midnight + 2–6am.
+    """
+    if hour_utc is None:
+        hour_utc = parse_utc_hour(timestamp)
+    if hour_utc is None:
+        return False
+    return hour_utc in DEEPSEEK_PEAK_UTC_HOURS
+
 
 def get_pricing(model):
     if not model:
@@ -47,24 +118,98 @@ def get_pricing(model):
     m = model.lower()
     if "fable" in m or "mythos" in m:
         return PRICING["claude-fable-5"]
+    if "deepseek" in m:
+        if "pro" in m:
+            return PRICING["deepseek-v4-pro"]
+        return PRICING["deepseek-v4-flash"]
     if "opus" in m:
         return PRICING["claude-opus-4-8"]
     if "sonnet" in m:
         return PRICING["claude-sonnet-4-6"]
     if "haiku" in m:
         return PRICING["claude-haiku-4-5"]
+    if "gpt-6-astra" in m:
+        return PRICING["gpt-6-astra"]
+    if "gpt-5.6-sol" in m:
+        return PRICING["gpt-5.6-sol"]
+    if "gpt-5.6-terra" in m:
+        return PRICING["gpt-5.6-terra"]
+    if "gpt-5.6-luna" in m:
+        return PRICING["gpt-5.6-luna"]
+    if "gpt-5.6" in m:
+        return PRICING["gpt-5.6-sol"]
+    if "gpt-5.5" in m:
+        return PRICING["gpt-5.5"]
+    if "gpt-5.4-mini" in m:
+        return PRICING["gpt-5.4-mini"]
+    if "gpt-5.4" in m:
+        return PRICING["gpt-5.4"]
+    if "grok-build-0.1" in m:
+        return PRICING["grok-build-0.1"]
+    if "grok-4.5" in m or "grok-build-latest" in m:
+        return PRICING["grok-4.5"]
     return None
 
-def calc_cost(model, inp, out, cache_read, cache_creation):
+
+def calc_cost(model, inp, out, cache_read, cache_creation, timestamp=None, hour_utc=None):
     p = get_pricing(model)
     if not p:
         return 0.0
-    return (
+    cost = (
         inp            * p["input"]       / 1_000_000 +
         out            * p["output"]      / 1_000_000 +
         cache_read     * p["cache_read"]  / 1_000_000 +
         cache_creation * p["cache_write"] / 1_000_000
     )
+    if is_deepseek_model(model) and deepseek_is_peak(timestamp=timestamp, hour_utc=hour_utc):
+        cost *= DEEPSEEK_PEAK_MULTIPLIER
+    return cost
+
+
+def _row_has(row, key):
+    try:
+        return key in row.keys()
+    except Exception:
+        return key in row
+
+
+def aggregate_costs(hour_rows):
+    """Roll up token sums + peak-aware costs from rows grouped by (model[, day], hour).
+
+    Each row needs: model, inp/out/cr/cc/turns, and either hour or timestamp.
+    Optional day field is preserved when present.
+    Returns list of dicts keyed by model (and day if provided), with a 'cost' field.
+    """
+    buckets = {}
+    for r in hour_rows:
+        model = r["model"] if _row_has(r, "model") else "unknown"
+        day = r["day"] if _row_has(r, "day") else None
+        key = (day, model) if day is not None else model
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "model": model,
+                "inp": 0, "out": 0, "cr": 0, "cc": 0, "turns": 0,
+                "cost": 0.0,
+            }
+            if day is not None:
+                b["day"] = day
+            buckets[key] = b
+        hour = r["hour"] if _row_has(r, "hour") else None
+        if hour is None and _row_has(r, "timestamp"):
+            hour = parse_utc_hour(r["timestamp"])
+        inp = (r["inp"] if _row_has(r, "inp") else 0) or 0
+        out = (r["out"] if _row_has(r, "out") else 0) or 0
+        cr = (r["cr"] if _row_has(r, "cr") else 0) or 0
+        cc = (r["cc"] if _row_has(r, "cc") else 0) or 0
+        turns = (r["turns"] if _row_has(r, "turns") else 0) or 0
+        b["inp"] += inp
+        b["out"] += out
+        b["cr"] += cr
+        b["cc"] += cc
+        b["turns"] += turns
+        b["cost"] += calc_cost(model, inp, out, cr, cc, hour_utc=hour)
+    return list(buckets.values())
 
 def fmt(n):
     if n >= 1_000_000:
@@ -100,30 +245,36 @@ def require_db():
 
 def cmd_scan(projects_dir=None):
     from scanner import scan
-    scan(projects_dir=Path(projects_dir) if projects_dir else None)
+    scan(projects_dir=Path(projects_dir) if projects_dir else None,
+         codex_dir=CODEX_DIR, grok_dir=GROK_DIR)
 
 
 def cmd_today():
     conn = require_db()
     today = date.today().isoformat()
 
-    rows = conn.execute("""
+    # Group by hour so DeepSeek peak-valley (2×) rates apply correctly.
+    hour_rows = conn.execute("""
         SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
+            COALESCE(model, 'unknown')                as model,
+            CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
+            SUM(input_tokens)                         as inp,
+            SUM(output_tokens)                        as out,
+            SUM(cache_read_tokens)                    as cr,
+            SUM(cache_creation_tokens)                as cc,
+            COUNT(*)                                  as turns
+        FROM all_usage
         WHERE substr(timestamp, 1, 10) = ?
-        GROUP BY model
-        ORDER BY inp + out DESC
+        GROUP BY model, hour
     """, (today,)).fetchall()
+    rows = sorted(
+        aggregate_costs(hour_rows),
+        key=lambda r: -(r["inp"] + r["out"] + r["cr"] + r["cc"]),
+    )
 
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
+        FROM all_usage
         WHERE substr(timestamp, 1, 10) = ?
     """, (today,)).fetchone()
 
@@ -131,7 +282,7 @@ def cmd_today():
         SELECT
             COUNT(*) as turns,
             SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) as tokens
-        FROM turns
+        FROM all_usage
         WHERE substr(timestamp, 1, 10) = ?
           AND COALESCE(is_subagent, 0) = 1
     """, (today,)).fetchone()
@@ -150,17 +301,18 @@ def cmd_today():
     total_cost = 0.0
 
     for r in rows:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        cost = r["cost"]
         total_cost += cost
-        total_inp += r["inp"] or 0
-        total_out += r["out"] or 0
-        total_cr  += r["cr"]  or 0
-        total_cc  += r["cc"]  or 0
+        total_inp += r["inp"]
+        total_out += r["out"]
+        total_cr  += r["cr"]
+        total_cc  += r["cc"]
         total_turns += r["turns"]
-        print(f"  {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        print(f"  {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
     hr()
-    print(f"  {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
+    print(f"  {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)} (known-price models)")
     print()
     print(f"  Sessions today:   {sessions['cnt']}")
     print(f"  Subagent tokens:  {fmt(subagent['tokens'] or 0)}  ({fmt(subagent['turns'] or 0)} turns)")
@@ -179,37 +331,41 @@ def cmd_week():
     start = start_d.isoformat()
     end = today_d.isoformat()
 
-    by_day_model = conn.execute("""
+    # Hour-bucketed so DeepSeek peak-valley rates apply correctly.
+    hour_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
+            substr(timestamp, 1, 10)                   as day,
+            COALESCE(model, 'unknown')                 as model,
+            CAST(substr(timestamp, 12, 2) AS INTEGER)  as hour,
+            SUM(input_tokens)                          as inp,
+            SUM(output_tokens)                         as out,
+            SUM(cache_read_tokens)                     as cr,
+            SUM(cache_creation_tokens)                 as cc,
+            COUNT(*)                                   as turns
+        FROM all_usage
         WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
-        GROUP BY day, model
+        GROUP BY day, model, hour
     """, (start, end)).fetchall()
-
-    by_model = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """, (start, end)).fetchall()
+    by_day_model = aggregate_costs(hour_rows)
+    # Re-aggregate by model only (sum day buckets)
+    model_map = {}
+    for r in by_day_model:
+        m = r["model"]
+        b = model_map.get(m)
+        if b is None:
+            b = {"model": m, "inp": 0, "out": 0, "cr": 0, "cc": 0, "turns": 0, "cost": 0.0}
+            model_map[m] = b
+        b["inp"] += r["inp"]; b["out"] += r["out"]
+        b["cr"] += r["cr"]; b["cc"] += r["cc"]
+        b["turns"] += r["turns"]; b["cost"] += r["cost"]
+    by_model = sorted(
+        model_map.values(),
+        key=lambda r: -(r["inp"] + r["out"] + r["cr"] + r["cc"]),
+    )
 
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
+        FROM all_usage
         WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
     """, (start, end)).fetchone()
 
@@ -224,15 +380,15 @@ def cmd_week():
         conn.close()
         return
 
-    # Aggregate per-day across models (with per-turn cost attribution)
+    # Aggregate per-day across models (peak-aware costs already in by_day_model)
     per_day = {}
     for r in by_day_model:
         d = r["day"]
         bucket = per_day.setdefault(d, {"turns": 0, "inp": 0, "out": 0, "cost": 0.0})
         bucket["turns"] += r["turns"]
-        bucket["inp"]   += r["inp"] or 0
-        bucket["out"]   += r["out"] or 0
-        bucket["cost"]  += calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        bucket["inp"]   += r["inp"]
+        bucket["out"]   += r["out"]
+        bucket["cost"]  += r["cost"]
 
     print("  By Day:")
     for i in range(7):
@@ -246,17 +402,18 @@ def cmd_week():
     total_inp = total_out = total_cr = total_cc = total_turns = 0
     total_cost = 0.0
     for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        cost = r["cost"]
         total_cost  += cost
-        total_inp   += r["inp"] or 0
-        total_out   += r["out"] or 0
-        total_cr    += r["cr"]  or 0
-        total_cc    += r["cc"]  or 0
+        total_inp   += r["inp"]
+        total_out   += r["out"]
+        total_cr    += r["cr"]
+        total_cc    += r["cc"]
         total_turns += r["turns"]
-        print(f"    {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        print(f"    {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
     hr()
-    print(f"    {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
+    print(f"    {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)} (known-price models)")
     print()
     print(f"  Sessions this week:  {sessions['cnt']}")
     print(f"  Cache read:          {fmt(total_cr)}")
@@ -275,7 +432,7 @@ def cmd_stats():
             COUNT(*)                  as sessions,
             MIN(first_timestamp)      as first,
             MAX(last_timestamp)       as last
-        FROM sessions
+        FROM all_sessions
     """).fetchone()
 
     # All-time totals from turns (more accurate — per-turn model attribution)
@@ -286,23 +443,39 @@ def cmd_stats():
             SUM(cache_read_tokens)        as cr,
             SUM(cache_creation_tokens)    as cc,
             COUNT(*)                      as turns
-        FROM turns
+        FROM all_usage
     """).fetchone()
 
-    # By model from turns (each turn has the actual model used)
-    by_model = conn.execute("""
+    # By model+hour from turns (peak-aware DeepSeek costing needs the hour)
+    hour_rows = conn.execute("""
         SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns,
-            COUNT(DISTINCT session_id) as sessions
-        FROM turns
-        GROUP BY model
-        ORDER BY inp + out DESC
+            COALESCE(model, 'unknown')                as model,
+            CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
+            SUM(input_tokens)                         as inp,
+            SUM(output_tokens)                        as out,
+            SUM(cache_read_tokens)                    as cr,
+            SUM(cache_creation_tokens)                as cc,
+            COUNT(*)                                  as turns
+        FROM all_usage
+        GROUP BY model, hour
     """).fetchall()
+    by_model = sorted(
+        aggregate_costs(hour_rows),
+        key=lambda r: -(r["inp"] + r["out"] + r["cr"] + r["cc"]),
+    )
+
+    # Session counts per model (separate query — can't sum hour-split session counts)
+    session_counts = {
+        r["model"]: r["sessions"]
+        for r in conn.execute("""
+            SELECT COALESCE(model, 'unknown') as model,
+                   COUNT(DISTINCT session_id) as sessions
+            FROM all_usage
+            GROUP BY model
+        """).fetchall()
+    }
+    for r in by_model:
+        r["sessions"] = session_counts.get(r["model"], 0)
 
     # Top 5 projects from turns (join with sessions for project name)
     top_projects = conn.execute("""
@@ -310,12 +483,14 @@ def cmd_stats():
             COALESCE(s.project_name, 'unknown') as project_name,
             SUM(t.input_tokens)  as inp,
             SUM(t.output_tokens) as out,
+            SUM(t.cache_read_tokens) as cr,
+            SUM(t.cache_creation_tokens) as cc,
             COUNT(*)             as turns,
             COUNT(DISTINCT t.session_id) as sessions
-        FROM turns t
-        LEFT JOIN sessions s ON t.session_id = s.session_id
+        FROM all_usage t
+        LEFT JOIN all_sessions s ON t.session_id = s.session_id
         GROUP BY s.project_name
-        ORDER BY inp + out DESC
+        ORDER BY inp + out + cr + cc DESC
         LIMIT 5
     """).fetchall()
 
@@ -324,7 +499,7 @@ def cmd_stats():
         SELECT
             COUNT(*) as turns,
             SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) as tokens
-        FROM turns
+        FROM all_usage
         WHERE COALESCE(is_subagent, 0) = 1
     """).fetchone()
 
@@ -338,21 +513,18 @@ def cmd_stats():
                 substr(timestamp, 1, 10) as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out
-            FROM turns
+            FROM all_usage
             WHERE timestamp >= datetime('now', '-30 days')
             GROUP BY day
         )
     """).fetchone()
 
-    # Build total cost across all models
-    total_cost = sum(
-        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        for r in by_model
-    )
+    # Build total cost across all models (peak-aware)
+    total_cost = sum(r["cost"] for r in by_model)
 
     print()
     hr("=")
-    print("  Claude Code Usage - All-Time Statistics")
+    print("  AI Usage - All-Time Statistics")
     hr("=")
 
     first_date = (session_info["first"] or "")[:10]
@@ -362,26 +534,28 @@ def cmd_stats():
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")
     print(f"  Subagent turns:   {fmt(subagent['turns'] or 0)}")
     print()
-    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (raw prompt tokens)")
+    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (non-cached prompt tokens)")
     print(f"  Output tokens:    {fmt(totals['out'] or 0):<12}  (generated tokens)")
-    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (90% cheaper than input)")
-    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (25% premium on input)")
+    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (reused prompt tokens)")
+    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (prompt tokens written to cache)")
     print(f"  Subagent tokens:  {fmt(subagent['tokens'] or 0):<12}  (included in totals)")
     print()
-    print(f"  Est. total cost:  ${total_cost:.4f}")
+    print(f"  Est. total cost:  ${total_cost:.4f}  (known-price models only)")
     hr()
 
     print("  By Model:")
     for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns'] or 0):<6}  "
-              f"in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        cost = r["cost"]
+        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns']):<6}  "
+              f"in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
     hr()
     print("  Top Projects:")
     for r in top_projects:
         print(f"    {(r['project_name'] or 'unknown'):<40}  sessions={r['sessions']:<3}  "
-              f"turns={fmt(r['turns'] or 0):<6}  tokens={fmt((r['inp'] or 0)+(r['out'] or 0))}")
+              f"turns={fmt(r['turns'] or 0):<6}  "
+              f"tokens={fmt((r['inp'] or 0)+(r['out'] or 0)+(r['cr'] or 0)+(r['cc'] or 0))}")
 
     if daily_avg["avg_inp"]:
         hr()
@@ -392,6 +566,15 @@ def cmd_stats():
     hr("=")
     print()
     conn.close()
+
+
+def cmd_accounts():
+    """Print quotas and balances for the accounts switched on in CodexBar."""
+    import codexbar_accounts
+
+    payload = codexbar_accounts.refresh()
+    print(codexbar_accounts.format_text(payload))
+    print()
 
 
 def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, surface=None):
@@ -448,6 +631,7 @@ Usage:
   python cli.py stats                        Show all-time statistics
   python cli.py dashboard [--projects-dir PATH] [--host HOST] [--port PORT] [--no-browser] [--surface SURFACE]
                                                  Scan + start dashboard (opens a browser unless --no-browser)
+  python cli.py accounts                     Show the accounts switched on in CodexBar
   python cli.py --version                    Print the version and exit
 """
 
@@ -457,6 +641,7 @@ COMMANDS = {
     "week": cmd_week,
     "stats": cmd_stats,
     "dashboard": cmd_dashboard,
+    "accounts": cmd_accounts,
 }
 
 def parse_named_arg(args, flag):

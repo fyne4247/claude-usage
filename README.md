@@ -6,7 +6,7 @@
 
 **Pro and Max subscribers get a progress bar. This gives you the full picture.**
 
-Claude Code writes detailed usage logs locally — token counts, models, sessions, projects — regardless of your plan. This dashboard reads those logs and turns them into charts and cost estimates. Works on API, Pro, and Max plans.
+Claude Code, Codex, and Grok Build write detailed usage logs locally — token counts, models, sessions, projects — regardless of your plan. This dashboard reads those logs and turns them into charts and estimated token costs. Works on API, Pro, and Max plans.
 
 ![Claude Usage Dashboard](docs/screenshot.png)
 
@@ -24,6 +24,8 @@ Captures usage from:
 - **Claude Code CLI** (`claude` command in terminal)
 - **VS Code extension** (Claude Code sidebar)
 - **Dispatched Code sessions** (sessions routed through Claude Code)
+- **Codex CLI** (local rollout and token-usage records)
+- **Grok Build** (local session update and turn-usage records)
 
 **Not captured:**
 - **Cowork sessions** — these run server-side and do not write local JSONL transcripts
@@ -121,7 +123,7 @@ python cli.py scan --projects-dir /path/to/transcripts
 
 The scanner is incremental — it tracks each file's path and modification time, so re-running `scan` is fast and only processes new or changed files.
 
-By default, the scanner checks both `~/.claude/projects/` and the Xcode Claude integration directory (`~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects/`), skipping any that don't exist. Use `--projects-dir` to scan a custom location instead.
+By default, the scanner checks both `~/.claude/projects/` and the Xcode Claude integration directory (`~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects/`), plus Codex's `~/.codex/sessions/` and `~/.codex/archived_sessions/` directories and Grok Build's `~/.grok/sessions/` directory. Missing directories are skipped. Use `--projects-dir` to scan a custom Claude projects location instead.
 
 ---
 
@@ -136,15 +138,17 @@ Claude Code writes one JSONL file per session to `~/.claude/projects/`. Each lin
 
 `scanner.py` parses those files and stores the data in a SQLite database at `~/.claude/usage.db`.
 
+Codex rollout files contain per-event token deltas and rate-limit snapshots. `codex_usage.py` imports those records incrementally into the same database, deduplicating history copied into resumed or forked rollouts by turn ID and cumulative usage checkpoint. Codex reports cache reads and writes as subsets of `input_tokens`; the shared reporting views split them into disjoint ordinary-input, cache-read, and cache-write buckets so charts and totals do not add the same tokens twice. Grok Build's `updates.jsonl` files contain `turn_completed` usage records and use the same inclusive-input normalization; `grok_usage.py` imports their token counts and any server-reported cost ticks.
+
 `dashboard.py` serves a single-page dashboard on `localhost:8080` with Chart.js charts (loaded from CDN). It auto-refreshes every 30 seconds and supports model filtering and a date-range dropdown with bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
 ---
 
 ## Cost estimates
 
-Costs are calculated using **Anthropic API pricing as of June 2026** ([claude.com/pricing#api](https://claude.com/pricing#api)).
+Costs are estimates calculated using **Anthropic, DeepSeek, OpenAI, and xAI API pricing**. They are not provider invoices. Anthropic rates are as of June 2026 ([claude.com/pricing#api](https://claude.com/pricing#api)); OpenAI rates use the September 2026 Standard short-context rates ([developers.openai.com/api/docs/pricing](https://developers.openai.com/api/docs/pricing)); xAI rates come from the [xAI pricing table](https://docs.x.ai/developers/pricing).
 
-**Only models whose name contains `fable`, `mythos`, `opus`, `sonnet`, or `haiku` are included in cost calculations.** Local models, unknown models, and any other model names are excluded (shown as `n/a`).
+**Only recognized Claude, DeepSeek, OpenAI, and xAI model names are included in cost calculations.** Local models, unknown models, and internal aliases without a published rate are excluded (shown as `n/a`).
 
 | Model | Input | Output | Cache Write | Cache Read |
 |-------|-------|--------|------------|-----------|
@@ -155,6 +159,25 @@ Costs are calculated using **Anthropic API pricing as of June 2026** ([claude.co
 | claude-opus-4-6 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
 | claude-sonnet-4-6 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $0.30/MTok |
 | claude-haiku-4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $0.10/MTok |
+
+OpenAI models currently observed in Codex local data are estimated at these Standard short-context rates:
+
+| Model | Input | Output | Cache Write | Cache Read |
+|-------|-------|--------|------------|-----------|
+| gpt-6-astra | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
+| gpt-5.6-sol | $4.00/MTok | $20.00/MTok | $5.00/MTok | $0.40/MTok |
+| gpt-5.6-terra | $2.00/MTok | $12.00/MTok | $2.50/MTok | $0.20/MTok |
+| gpt-5.6-luna | $0.20/MTok | $1.20/MTok | $0.25/MTok | $0.02/MTok |
+| gpt-5.5 | $5.00/MTok | $30.00/MTok | n/a | $0.50/MTok |
+| gpt-5.4 | $2.50/MTok | $15.00/MTok | n/a | $0.25/MTok |
+| gpt-5.4-mini | $0.75/MTok | $4.50/MTok | n/a | $0.075/MTok |
+
+Grok Build models use these current xAI API-equivalent rates for estimates:
+
+| Model | Input | Output | Cache Write | Cache Read |
+|-------|-------|--------|------------|-----------|
+| grok-4.5 / grok-4.5-build | $2.00/MTok | $6.00/MTok | n/a | $0.30/MTok |
+| grok-build-0.1 | $1.00/MTok | $2.00/MTok | n/a | $0.20/MTok |
 
 > **Note:** These are API prices. If you use Claude Code via a Max or Pro subscription, your actual cost structure is different (subscription-based, not per-token).
 

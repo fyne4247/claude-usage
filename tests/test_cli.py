@@ -5,7 +5,11 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 import cli
-from cli import get_pricing, calc_cost, fmt, fmt_cost, PRICING
+from cli import (
+    get_pricing, calc_cost, fmt, fmt_cost, PRICING,
+    is_deepseek_model, deepseek_is_peak, parse_utc_hour,
+    DEEPSEEK_PEAK_MULTIPLIER,
+)
 
 
 class TestGetPricing(unittest.TestCase):
@@ -55,6 +59,20 @@ class TestGetPricing(unittest.TestCase):
         p = get_pricing("claude-opus-4-8")
         self.assertEqual(p["input"], 5.00)
         self.assertEqual(p["output"], 25.00)
+
+    def test_current_openai_standard_short_context_prices(self):
+        expected = {
+            "gpt-6-astra": (10.00, 50.00, 1.00, 12.50),
+            "gpt-5.6-sol": (4.00, 20.00, 0.40, 5.00),
+            "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
+            "gpt-5.6-luna": (0.20, 1.20, 0.02, 0.25),
+        }
+        for model, values in expected.items():
+            p = PRICING[model]
+            self.assertEqual(
+                (p["input"], p["output"], p["cache_read"], p["cache_write"]),
+                values,
+            )
 
     def test_opus_4_7_has_explicit_entry(self):
         """Regression guard for issue #61 — Opus 4.7 must be present."""
@@ -110,6 +128,62 @@ class TestGetPricing(unittest.TestCase):
     def test_empty_string_returns_none(self):
         self.assertIsNone(get_pricing(""))
 
+    def test_deepseek_v4_flash_pricing(self):
+        p = get_pricing("deepseek-v4-flash")
+        self.assertAlmostEqual(p["input"], 0.14)
+        self.assertAlmostEqual(p["output"], 0.28)
+        self.assertAlmostEqual(p["cache_read"], 0.0028)
+        self.assertAlmostEqual(p["cache_write"], 0.14)
+
+    def test_deepseek_v4_pro_pricing(self):
+        p = get_pricing("deepseek-v4-pro")
+        self.assertAlmostEqual(p["input"], 0.435)
+        self.assertAlmostEqual(p["output"], 0.87)
+        self.assertAlmostEqual(p["cache_read"], 0.003625)
+        self.assertAlmostEqual(p["cache_write"], 0.435)
+
+    def test_deepseek_legacy_names_map_to_flash(self):
+        for model in ("deepseek-chat", "deepseek-reasoner"):
+            p = get_pricing(model)
+            self.assertAlmostEqual(p["input"], 0.14, msg=model)
+            self.assertAlmostEqual(p["output"], 0.28, msg=model)
+
+    def test_deepseek_substring_fallback(self):
+        self.assertAlmostEqual(get_pricing("custom-deepseek-pro-x")["input"], 0.435)
+        self.assertAlmostEqual(get_pricing("my-deepseek-flash")["input"], 0.14)
+
+
+class TestDeepseekPeakHours(unittest.TestCase):
+    def test_is_deepseek_model(self):
+        self.assertTrue(is_deepseek_model("deepseek-v4-pro"))
+        self.assertTrue(is_deepseek_model("DeepSeek-V4-Flash"))
+        self.assertFalse(is_deepseek_model("claude-opus-4-8"))
+        self.assertFalse(is_deepseek_model(None))
+
+    def test_parse_utc_hour_from_iso(self):
+        self.assertEqual(parse_utc_hour("2026-07-22T21:39:20.827Z"), 21)
+        self.assertEqual(parse_utc_hour("2026-07-22T06:00:00Z"), 6)
+        self.assertEqual(parse_utc_hour("2026-07-22T01:59:59Z"), 1)
+
+    def test_peak_hours_utc(self):
+        # Peak: 01:00–04:00 and 06:00–10:00 UTC (hours 1,2,3,6,7,8,9)
+        for h in (1, 2, 3, 6, 7, 8, 9):
+            self.assertTrue(deepseek_is_peak(hour_utc=h), f"hour {h} should be peak")
+        for h in (0, 4, 5, 10, 12, 15, 21, 23):
+            self.assertFalse(deepseek_is_peak(hour_utc=h), f"hour {h} should be valley")
+
+    def test_peak_from_timestamp(self):
+        # 06:30 UTC → peak
+        self.assertTrue(deepseek_is_peak(timestamp="2026-07-22T06:30:00Z"))
+        # 21:39 UTC → valley (EDT evening)
+        self.assertFalse(deepseek_is_peak(timestamp="2026-07-22T21:39:20.827Z"))
+        # 03:00 UTC → peak (EDT previous evening / late night)
+        self.assertTrue(deepseek_is_peak(timestamp="2026-07-22T03:00:00Z"))
+
+    def test_no_timestamp_is_valley(self):
+        self.assertFalse(deepseek_is_peak())
+        self.assertFalse(deepseek_is_peak(timestamp=None, hour_utc=None))
+
 
 class TestCalcCost(unittest.TestCase):
     def test_basic_cost_calculation(self):
@@ -157,6 +231,40 @@ class TestCalcCost(unittest.TestCase):
     def test_non_anthropic_model_costs_zero(self):
         cost = calc_cost("gpt-4o", 1_000_000, 500_000, 0, 0)
         self.assertEqual(cost, 0.0)
+
+    def test_normalized_codex_input_and_cache_are_each_billed_once(self):
+        # The all_usage view converts Codex's inclusive native input count into
+        # disjoint ordinary-input and cached-input buckets before costing.
+        cost = calc_cost("gpt-5.6-sol", 100_000, 0, 900_000, 0)
+        self.assertAlmostEqual(cost, 100_000 * 4.00 / 1_000_000 +
+                               900_000 * 0.40 / 1_000_000)
+
+    def test_normalized_grok_input_and_cache_are_each_billed_once(self):
+        cost = calc_cost("grok-4.5-build", 100_000, 0, 900_000, 0)
+        self.assertAlmostEqual(cost, 100_000 * 2.00 / 1_000_000 +
+                               900_000 * 0.30 / 1_000_000)
+
+    def test_deepseek_flash_valley_cost(self):
+        # 1M cache-miss input @ $0.14 + 1M output @ $0.28 = $0.42 (valley)
+        cost = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=12)
+        self.assertAlmostEqual(cost, 0.42)
+
+    def test_deepseek_flash_peak_doubles(self):
+        valley = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=12)
+        peak = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=7)
+        self.assertAlmostEqual(peak, valley * DEEPSEEK_PEAK_MULTIPLIER)
+        self.assertAlmostEqual(peak, 0.84)
+
+    def test_deepseek_pro_cache_hit_peak(self):
+        # 1M cache hits @ $0.003625 peak = 0.00725
+        cost = calc_cost("deepseek-v4-pro", 0, 0, 1_000_000, 0, hour_utc=2)
+        self.assertAlmostEqual(cost, 0.003625 * 2)
+
+    def test_claude_unaffected_by_peak_hour(self):
+        a = calc_cost("claude-sonnet-4-6", 1_000_000, 0, 0, 0, hour_utc=7)
+        b = calc_cost("claude-sonnet-4-6", 1_000_000, 0, 0, 0, hour_utc=12)
+        self.assertAlmostEqual(a, b)
+        self.assertAlmostEqual(a, 3.00)
 
 
 class TestFmt(unittest.TestCase):

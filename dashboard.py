@@ -5,10 +5,15 @@ dashboard.py - Local web dashboard served on localhost:8080.
 import json
 import os
 import sqlite3
+import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
 from datetime import datetime
+
+import codexbar_accounts
+
+_ACCOUNT_REFRESH_LOCK = threading.Lock()
 
 from scanner import VERSION, init_db
 
@@ -48,7 +53,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # as two separate "unknown" rows.
     model_rows = conn.execute("""
         SELECT COALESCE(NULLIF(model, ''), 'unknown') as model
-        FROM turns
+        FROM all_usage
         GROUP BY COALESCE(NULLIF(model, ''), 'unknown')
         ORDER BY SUM(input_tokens + output_tokens) DESC
     """).fetchall()
@@ -64,7 +69,7 @@ def get_dashboard_data(db_path=DB_PATH):
             SUM(cache_read_tokens)     as cache_read,
             SUM(cache_creation_tokens) as cache_creation,
             COUNT(*)                   as turns
-        FROM turns
+        FROM all_usage
         GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown')
         ORDER BY day, model
     """).fetchall()
@@ -81,25 +86,32 @@ def get_dashboard_data(db_path=DB_PATH):
 
     # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
     # Timestamps are ISO8601 UTC (e.g. "2026-04-08T09:30:00Z"); chars 12-13 = hour.
+    # Token fields included so DeepSeek peak-valley (2×) costs can be applied per UTC hour.
     hourly_rows = conn.execute("""
         SELECT
             substr(timestamp, 1, 10)                  as day,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
+            SUM(input_tokens)                         as input,
             SUM(output_tokens)                        as output,
+            SUM(cache_read_tokens)                    as cache_read,
+            SUM(cache_creation_tokens)                as cache_creation,
             COUNT(*)                                  as turns
-        FROM turns
+        FROM all_usage
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
         GROUP BY day, hour, COALESCE(NULLIF(model, ''), 'unknown')
         ORDER BY day, hour, model
     """).fetchall()
 
     hourly_by_model = [{
-        "day":    r["day"],
-        "hour":   r["hour"] if r["hour"] is not None else 0,
-        "model":  r["model"],
-        "output": r["output"] or 0,
-        "turns":  r["turns"] or 0,
+        "day":            r["day"],
+        "hour":           r["hour"] if r["hour"] is not None else 0,
+        "model":          r["model"],
+        "input":          r["input"] or 0,
+        "output":         r["output"] or 0,
+        "cache_read":     r["cache_read"] or 0,
+        "cache_creation": r["cache_creation"] or 0,
+        "turns":          r["turns"] or 0,
     } for r in hourly_rows]
 
     # ── All sessions (client filters by range and model) ──────────────────────
@@ -109,7 +121,7 @@ def get_dashboard_data(db_path=DB_PATH):
             total_input_tokens, total_output_tokens,
             total_cache_read, total_cache_creation, model, turn_count,
             git_branch, topic
-        FROM sessions
+        FROM all_sessions
         ORDER BY last_timestamp DESC
     """).fetchall()
 
@@ -160,7 +172,7 @@ def get_dashboard_data(db_path=DB_PATH):
             SUM(t.cache_creation_tokens)             as cache_creation,
             COUNT(DISTINCT t.agent_id)               as dispatches,
             COUNT(*)                                 as turns
-        FROM turns t
+        FROM all_usage t
         LEFT JOIN agents a ON t.agent_id = a.agent_id
         WHERE t.is_subagent = 1
         GROUP BY day, agent_type, model
@@ -195,7 +207,7 @@ def get_dashboard_data(db_path=DB_PATH):
             a.total_duration_ms                      as duration_ms,
             a.tool_use_count                         as tool_uses,
             a.status                                 as status
-        FROM turns t
+        FROM all_usage t
         LEFT JOIN agents a ON t.agent_id = a.agent_id
         WHERE t.is_subagent = 1 AND t.agent_id IS NOT NULL
         GROUP BY t.agent_id
@@ -219,6 +231,22 @@ def get_dashboard_data(db_path=DB_PATH):
         "status":         r["status"],
     } for r in top_dispatch_rows]
 
+    rate_limit_row = conn.execute("""
+        SELECT plan_type, used_percent, window_minutes, resets_at, timestamp
+        FROM codex_rate_limits
+        ORDER BY timestamp DESC, line_number DESC
+        LIMIT 1
+    """).fetchone()
+    codex_rate_limit = None
+    if rate_limit_row:
+        codex_rate_limit = {
+            "plan_type": rate_limit_row["plan_type"],
+            "used_percent": rate_limit_row["used_percent"],
+            "window_minutes": rate_limit_row["window_minutes"],
+            "resets_at": rate_limit_row["resets_at"],
+            "timestamp": rate_limit_row["timestamp"],
+        }
+
     conn.close()
 
     return {
@@ -228,6 +256,7 @@ def get_dashboard_data(db_path=DB_PATH):
         "sessions_all":    sessions_all,
         "subagent_by_type": subagent_by_type,
         "top_dispatches":  top_dispatches,
+        "codex_rate_limit": codex_rate_limit,
         "generated_at":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -432,7 +461,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .table-card.collapsed > *:not(.section-title):not(.section-header),
   .table-card.collapsed .section-header > *:not(.section-title) { display: none; }
 
-  @media (max-width: 768px) { .charts-grid { grid-template-columns: 1fr; } .chart-card.wide { grid-column: 1; } }
+  .account-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+  .account-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .account-card h3 { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 2px; }
+  .account-sub, .account-note, .account-pace, .window-meta, .account-source { color: var(--muted); font-size: 12px; line-height: 1.4; }
+  .account-note { margin-top: 8px; }
+  .account-error { color: var(--red); font-size: 12px; margin-top: 6px; }
+  .window-block { margin-top: 10px; }
+  .window-label { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 4px; }
+  .meter { height: 8px; background: #2a2b2c; border-radius: 99px; overflow: hidden; }
+  .meter > span { display: block; height: 100%; background: var(--accent); }
+  .meter.warm > span { background: #D9A84E; }
+  .meter.hot > span { background: var(--red); }
+  .detail-block { margin-top: 10px; }
+  .detail-block h4 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 4px; }
+  .detail-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; }
+  .detail-row b { font-weight: 600; text-align: right; }
+  .accounts-lead { color: var(--muted); font-size: 12px; margin: -4px 0 12px; }
+  #accounts-refresh { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  #accounts-refresh:hover { color: var(--text); border-color: var(--accent); }
+  #accounts-refresh:disabled { opacity: 0.5; cursor: not-allowed; }
+  #sec-accounts { scroll-margin-top: calc(var(--jump-h) + 14px); margin-bottom: 24px; }
+
+  @media (max-width: 768px) { .charts-grid { grid-template-columns: 1fr; } .chart-card.wide { grid-column: 1; } .account-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -477,6 +528,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 <nav id="jump-bar" aria-label="Jump to section">
+  <button class="jump-link" data-target="sec-accounts">Accounts</button>
   <button class="jump-link" data-target="stats-row">Overview</button>
   <div class="jump-menu">
     <button type="button" class="jump-trigger" aria-haspopup="true" aria-expanded="false">
@@ -507,6 +559,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </nav>
 
 <div class="container">
+  <div class="chart-card wide" id="sec-accounts" data-card="accounts">
+    <div class="chart-header">
+      <h2><span class="card-caret">&#9656;</span>Accounts</h2>
+      <div class="chart-header-right">
+        <button id="accounts-refresh" type="button" onclick="refreshAccounts()" title="Ask CodexBar again for the accounts you have switched on">&#x21bb; Refresh accounts</button>
+      </div>
+    </div>
+    <p class="accounts-lead" id="accounts-lead">Reading the accounts switched on in CodexBar.</p>
+    <div class="account-grid" id="account-grid"></div>
+  </div>
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
     <div class="chart-card wide" id="sec-daily" data-card="daily">
@@ -621,7 +683,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of June 2026. Only models containing <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. Account cards come from CodexBar and are not added into the estimated-cost totals. DeepSeek's website total already includes the DeepSeek calls in the charts, so those two figures are not an extra bill.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -731,7 +793,10 @@ function tzDisplayName(tzMode) {
   }
 }
 
-// ── Pricing (Anthropic API, June 2026) ─────────────────────────────────────
+// ── Pricing (API-equivalent estimates, September 2026) ─────────────────────
+// DeepSeek: https://api-docs.deepseek.com/quick_start/pricing/
+// Peak hours (UTC): 01:00–04:00 & 06:00–10:00 → 2× all rates.
+// Eastern: EST 8–11pm & 1–5am · EDT 9pm–midnight & 2–6am.
 const PRICING = {
   // Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
   // (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
@@ -747,13 +812,47 @@ const PRICING = {
   'claude-haiku-4-7':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
   'claude-haiku-4-6':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
   'claude-haiku-4-5':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
+  // DeepSeek V4 — input = cache miss, cache_read = cache hit; cache_write → miss.
+  'deepseek-v4-pro':   { input: 0.435, output: 0.87, cache_write: 0.435, cache_read: 0.003625 },
+  'deepseek-v4-flash': { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
+  'deepseek-chat':     { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
+  'deepseek-reasoner': { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
+  // OpenAI current Standard short-context rates, per 1M tokens (Sep 2026).
+  'gpt-6-astra':   { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
+  'gpt-5.6-sol':   { input: 4.00,  output: 20.00, cache_write: 5.00,  cache_read: 0.40 },
+  'gpt-5.6-terra': { input: 2.00,  output: 12.00, cache_write: 2.50,  cache_read: 0.20 },
+  'gpt-5.6-luna':  { input: 0.20,  output:  1.20, cache_write: 0.25,  cache_read: 0.02 },
+  'gpt-5.5':       { input: 5.00,  output: 30.00, cache_write: 0.00, cache_read: 0.50 },
+  'gpt-5.4':       { input: 2.50,  output: 15.00, cache_write: 0.00, cache_read: 0.25 },
+  'gpt-5.4-mini':  { input: 0.75, output:  4.50, cache_write: 0.00, cache_read: 0.075 },
+  // xAI API-equivalent estimates for Grok Build local usage.
+  'grok-4.5':       { input: 2.00, output: 6.00, cache_write: 0.00, cache_read: 0.30 },
+  'grok-build-0.1': { input: 1.00, output: 2.00, cache_write: 0.00, cache_read: 0.20 },
 };
+
+const DEEPSEEK_PEAK_UTC_HOURS = new Set([1, 2, 3, 6, 7, 8, 9]);
+const DEEPSEEK_PEAK_MULTIPLIER = 2.0;
+
+function isDeepseekModel(model) {
+  return !!(model && model.toLowerCase().includes('deepseek'));
+}
+
+function deepseekIsPeak(hourUtc) {
+  return hourUtc != null && DEEPSEEK_PEAK_UTC_HOURS.has(hourUtc);
+}
 
 function isBillable(model) {
   if (!model) return false;
   const m = model.toLowerCase();
   return m.includes('fable') || m.includes('mythos') ||
-         m.includes('opus') || m.includes('sonnet') || m.includes('haiku');
+         m.includes('opus') || m.includes('sonnet') || m.includes('haiku') ||
+         m.includes('deepseek') || m.includes('gpt-5.') || m.includes('gpt-6.') ||
+         m.includes('grok-4.5') ||
+         m.includes('grok-build-0.1') || m.includes('grok-build-latest');
+}
+
+function isAnthropicModel(model) {
+  return !!(model && model.toLowerCase().includes('claude'));
 }
 
 function getPricing(model) {
@@ -764,22 +863,40 @@ function getPricing(model) {
   }
   const m = model.toLowerCase();
   if (m.includes('fable') || m.includes('mythos')) return PRICING['claude-fable-5'];
+  if (m.includes('deepseek')) {
+    if (m.includes('pro')) return PRICING['deepseek-v4-pro'];
+    return PRICING['deepseek-v4-flash'];
+  }
   if (m.includes('opus'))   return PRICING['claude-opus-4-8'];
   if (m.includes('sonnet')) return PRICING['claude-sonnet-4-6'];
   if (m.includes('haiku'))  return PRICING['claude-haiku-4-5'];
+  if (m.includes('gpt-6-astra')) return PRICING['gpt-6-astra'];
+  if (m.includes('gpt-5.6-sol')) return PRICING['gpt-5.6-sol'];
+  if (m.includes('gpt-5.6-terra')) return PRICING['gpt-5.6-terra'];
+  if (m.includes('gpt-5.6-luna')) return PRICING['gpt-5.6-luna'];
+  if (m.includes('gpt-5.6')) return PRICING['gpt-5.6-sol'];
+  if (m.includes('gpt-5.5')) return PRICING['gpt-5.5'];
+  if (m.includes('gpt-5.4-mini')) return PRICING['gpt-5.4-mini'];
+  if (m.includes('gpt-5.4')) return PRICING['gpt-5.4'];
+  if (m.includes('grok-build-0.1')) return PRICING['grok-build-0.1'];
+  if (m.includes('grok-4.5') || m.includes('grok-build-latest')) return PRICING['grok-4.5'];
   return null;
 }
 
-function calcCost(model, inp, out, cacheRead, cacheCreation) {
+function calcCost(model, inp, out, cacheRead, cacheCreation, hourUtc = null) {
   if (!isBillable(model)) return 0;
   const p = getPricing(model);
   if (!p) return 0;
-  return (
+  let cost = (
     inp           * p.input       / 1e6 +
     out           * p.output      / 1e6 +
     cacheRead     * p.cache_read  / 1e6 +
     cacheCreation * p.cache_write / 1e6
   );
+  if (isDeepseekModel(model) && deepseekIsPeak(hourUtc)) {
+    cost *= DEEPSEEK_PEAK_MULTIPLIER;
+  }
+  return cost;
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────
@@ -1014,8 +1131,8 @@ function buildFilterUI(allModels) {
   allModelsList = [...allModels];
   selectedModels = readURLModels(allModels);
   const sorted = sortedModels(allModels);
-  const anthropic = sorted.filter(m => isBillable(m));
-  const other     = sorted.filter(m => !isBillable(m));
+  const anthropic = sorted.filter(m => isAnthropicModel(m));
+  const other     = sorted.filter(m => !isAnthropicModel(m));
   const rowHTML = m => {
     const checked = selectedModels.has(m);
     return `<label class="model-cb-label ${checked ? 'checked' : ''}" data-model="${esc(m)}" title="${esc(m)}">
@@ -1188,16 +1305,36 @@ function applyFilter() {
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
-  // By model: aggregate tokens + turns from daily data
+  // Hourly rows (UTC hour) — used for DeepSeek peak-aware model costs + hourly chart
+  const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
+    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
+  );
+
+  // By model: tokens from daily data; costs from hourly buckets (peak-aware for DeepSeek)
   const modelMap = {};
   for (const r of filteredDaily) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0 };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
     const m = modelMap[r.model];
     m.input          += r.input;
     m.output         += r.output;
     m.cache_read     += r.cache_read;
     m.cache_creation += r.cache_creation;
     m.turns          += r.turns;
+  }
+  for (const r of hourlySrc) {
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
+    modelMap[r.model].cost += calcCost(
+      r.model,
+      r.input || 0, r.output || 0, r.cache_read || 0, r.cache_creation || 0,
+      r.hour
+    );
+    modelMap[r.model]._costFromHourly = true;
+  }
+  // Fallback for models with no hourly rows: flat/valley rates
+  for (const m of Object.values(modelMap)) {
+    if (!m._costFromHourly) {
+      m.cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+    }
   }
 
   // Filter sessions by model + date range
@@ -1210,9 +1347,12 @@ function applyFilter() {
     if (modelMap[s.model]) modelMap[s.model].sessions++;
   }
 
-  const byModel = Object.values(modelMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
+  const byModel = Object.values(modelMap).sort((a, b) =>
+    (b.input + b.output + b.cache_read + b.cache_creation) -
+    (a.input + a.output + a.cache_read + a.cache_creation));
 
   // By project: aggregate from filtered sessions
+  // (session-level hour unknown → valley rates for DeepSeek; model totals above are peak-aware)
   const projMap = {};
   for (const s of filteredSessions) {
     if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
@@ -1225,7 +1365,9 @@ function applyFilter() {
     p.sessions++;
     p.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
   }
-  const byProject = Object.values(projMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
+  const byProject = Object.values(projMap).sort((a, b) =>
+    (b.input + b.output + b.cache_read + b.cache_creation) -
+    (a.input + a.output + a.cache_read + a.cache_creation));
 
   // By project+branch: aggregate from filtered sessions
   const projBranchMap = {};
@@ -1243,7 +1385,7 @@ function applyFilter() {
   }
   const byProjectBranch = Object.values(projBranchMap).sort((a, b) => b.cost - a.cost);
 
-  // Totals
+  // Totals — use peak-aware model costs
   const totals = {
     sessions:       filteredSessions.length,
     turns:          byModel.reduce((s, m) => s + m.turns, 0),
@@ -1251,16 +1393,13 @@ function applyFilter() {
     output:         byModel.reduce((s, m) => s + m.output, 0),
     cache_read:     byModel.reduce((s, m) => s + m.cache_read, 0),
     cache_creation: byModel.reduce((s, m) => s + m.cache_creation, 0),
-    cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation), 0),
+    cost:           byModel.reduce((s, m) => s + (m.cost || 0), 0),
     subagent_tokens: (rawData.subagent_by_type || [])
       .filter(r => selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end))
       .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
   };
 
-  // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
-  const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  // Hourly aggregation (filtered by model + range, then bucketed by display TZ)
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Subagent breakdown by type (filtered by range + selected models)
@@ -1316,12 +1455,12 @@ function renderStats(t) {
   const stats = [
     { label: 'Sessions',       value: t.sessions.toLocaleString(), sub: rangeLabel },
     { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
-    { label: 'Input Tokens',   value: fmt(t.input),                sub: rangeLabel },
+    { label: 'Input Tokens',   value: fmt(t.input),                sub: 'non-cached · ' + rangeLabel },
     { label: 'Output Tokens',  value: fmt(t.output),               sub: rangeLabel },
     { label: 'Subagent Tokens', value: fmt(t.subagent_tokens || 0), sub: 'included in totals' },
     { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
     { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
-    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, June 2026', color: C.green },
+    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'known-price models · Standard short-context API · Sep 2026', color: C.green },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -1693,12 +1832,18 @@ function updateModelSortIcons() {
   if (icon) icon.textContent = modelSortDir === 'desc' ? ' \u25bc' : ' \u25b2';
 }
 
+function modelEstCost(m) {
+  // Prefer precomputed peak-aware cost from hourly aggregation when present.
+  if (typeof m.cost === 'number') return m.cost;
+  return calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+}
+
 function sortModels(byModel) {
   return [...byModel].sort((a, b) => {
     let av, bv;
     if (modelSortCol === 'cost') {
-      av = calcCost(a.model, a.input, a.output, a.cache_read, a.cache_creation);
-      bv = calcCost(b.model, b.input, b.output, b.cache_read, b.cache_creation);
+      av = modelEstCost(a);
+      bv = modelEstCost(b);
     } else {
       av = a[modelSortCol] ?? 0;
       bv = b[modelSortCol] ?? 0;
@@ -1713,7 +1858,7 @@ function renderModelCostTable(byModel) {
   const sorted = sortModels(byModel);
   const shown = sorted.slice(0, shownCount(modelLimit, sorted.length));
   document.getElementById('model-cost-body').innerHTML = shown.map(m => {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+    const cost = modelEstCost(m);
     const costCell = isBillable(m.model)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
@@ -1856,7 +2001,7 @@ function downloadCSV(reportType, header, rows) {
 function exportModelCSV() {
   const header = ['Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
   const rows = sortModels(lastByModel).map(m => {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+    const cost = modelEstCost(m);
     return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, cost.toFixed(4)];
   });
   downloadCSV('cost_by_model', header, rows);
@@ -1932,7 +2077,14 @@ async function loadData() {
       return;
     }
     const refreshNote = rangeIncludesToday(selectedRange) ? '<br>Auto-refresh in 30s' : '';
-    document.getElementById('meta').innerHTML = 'Updated: ' + esc(d.generated_at) + refreshNote;
+    const q = d.codex_rate_limit;
+    let quotaNote = '';
+    if (q && q.used_percent != null) {
+      const plan = q.plan_type ? ' (' + esc(q.plan_type) + ')' : '';
+      const reset = q.resets_at ? ' · resets ' + esc(new Date(q.resets_at * 1000).toLocaleString()) : '';
+      quotaNote = '<br>Codex window: ' + esc(String(q.used_percent)) + '% used' + plan + reset;
+    }
+    document.getElementById('meta').innerHTML = 'Updated: ' + esc(d.generated_at) + refreshNote + quotaNote;
 
     const isFirstLoad = rawData === null;
     rawData = d;
@@ -2180,9 +2332,123 @@ function initSectionNav() {
   updateActive();
 }
 
+// ── CodexBar accounts ───────────────────────────────────────────────────────
+// Quotas and balances come from the CodexBar app. They stay off the estimated
+// cost charts so a website total is not added on top of local log estimates.
+let accountsPoll = null;
+
+function meterClass(percent) {
+  if (typeof percent !== 'number') return 'meter';
+  if (percent >= 85) return 'meter hot';
+  if (percent >= 60) return 'meter warm';
+  return 'meter';
+}
+
+function formatAccountValue(value, unit) {
+  if (value == null || value === '') return '';
+  if (unit === 'USD' && typeof value === 'number') return '$' + value.toFixed(2);
+  if (unit === 'tokens' && typeof value === 'number') return fmt(value);
+  return String(value);
+}
+
+function renderAccounts(payload) {
+  const lead = document.getElementById('accounts-lead');
+  const grid = document.getElementById('account-grid');
+  if (!lead || !grid) return;
+  const providers = (payload && payload.providers) || [];
+  if (payload && payload.error && !providers.length) {
+    lead.textContent = payload.error;
+    grid.innerHTML = '';
+    return;
+  }
+  if (!providers.length) {
+    lead.textContent = payload && payload.refreshing
+      ? 'Asking CodexBar for the accounts you have switched on…'
+      : 'No CodexBar accounts yet.';
+    grid.innerHTML = '';
+    return;
+  }
+  const when = payload.fetched_at ? new Date(payload.fetched_at).toLocaleString() : '';
+  lead.textContent = 'From CodexBar' + (when ? ' · updated ' + when : '') + (payload.refreshing ? ' · refreshing…' : '');
+  grid.innerHTML = providers.map(provider => {
+    const windows = (provider.windows || []).map(window => {
+      const percent = typeof window.used_percent === 'number' ? Math.max(0, Math.min(100, window.used_percent)) : null;
+      // A dollar balance reports 0% with no time window. Show the words, not an empty bar.
+      const showMeter = percent != null && (window.window_minutes || percent > 0);
+      const meta = window.reset_description || (window.resets_at ? 'resets ' + new Date(window.resets_at).toLocaleString() : '');
+      if (!showMeter) {
+        return '<div class="window-block"><div class="window-label"><span>' + esc(window.label || 'Usage') + '</span></div>' + (meta ? '<div class="window-meta">' + esc(meta) + '</div>' : '') + '</div>';
+      }
+      return '<div class="window-block"><div class="window-label"><span>' + esc(window.label || 'Usage') + '</span><span>' + esc(Math.round(percent) + '%') + '</span></div><div class="' + meterClass(percent) + '"><span style="width:' + percent + '%"></span></div>' + (meta ? '<div class="window-meta">' + esc(meta) + '</div>' : '') + '</div>';
+    }).join('');
+    const pace = (provider.pace || []).map(item => '<div class="account-pace">' + esc(item.summary) + '</div>').join('');
+    const details = (provider.details || []).map(block => {
+      const rows = (block.rows || []).map(row => {
+        const secondary = row.secondary ? ' <span class="account-source">' + esc(row.secondary) + '</span>' : '';
+        return '<div class="detail-row"><span>' + esc(row.label || '') + secondary + '</span><b>' + esc(row.value == null ? '' : String(row.value)) + '</b></div>';
+      }).join('');
+      const points = ((block.chart && block.chart.points) || []).map(point => {
+        return '<div class="detail-row"><span>' + esc(point.label || '') + '</span><b>' + esc(formatAccountValue(point.value, block.chart.unit)) + '</b></div>';
+      }).join('');
+      const title = block.title ? '<h4>' + esc(block.title) + '</h4>' : '';
+      return '<div class="detail-block">' + title + rows + points + '</div>';
+    }).join('');
+    const bits = [];
+    if (provider.account) bits.push(provider.account);
+    if (provider.plan) bits.push(provider.plan);
+    if (provider.organization) bits.push(provider.organization);
+    let extra = '';
+    if (provider.subscription_renews_at) {
+      extra += '<div class="account-source">Renews ' + esc(new Date(provider.subscription_renews_at).toLocaleString()) + '</div>';
+    }
+    if (provider.reset_credits) {
+      extra += '<div class="account-source">Reset credits: ' + esc(String(provider.reset_credits)) + '</div>';
+    }
+    if (provider.source) extra += '<div class="account-source">Source: ' + esc(provider.source) + '</div>';
+    const error = provider.error ? '<div class="account-error">' + esc(provider.error) + '</div>' : '';
+    const note = provider.note ? '<div class="account-note">' + esc(provider.note) + '</div>' : '';
+    return '<article class="account-card"><h3>' + esc(provider.name || provider.provider || 'Account') + '</h3><div class="account-sub">' + esc(bits.join(' · ')) + '</div>' + extra + error + windows + pace + details + note + '</article>';
+  }).join('');
+}
+
+function scheduleAccountsPoll(ms) {
+  if (accountsPoll) clearTimeout(accountsPoll);
+  accountsPoll = setTimeout(loadAccounts, ms);
+}
+
+async function loadAccounts() {
+  try {
+    const resp = await fetch('/api/accounts');
+    const payload = await resp.json();
+    renderAccounts(payload);
+    if (!payload.fetched_at || payload.refreshing) scheduleAccountsPoll(2000);
+    else scheduleAccountsPoll(180000);
+  } catch (e) {
+    const lead = document.getElementById('accounts-lead');
+    if (lead) lead.textContent = 'Could not read CodexBar accounts. Will try again.';
+    scheduleAccountsPoll(5000);
+  }
+}
+
+async function refreshAccounts() {
+  const btn = document.getElementById('accounts-refresh');
+  if (btn) { btn.disabled = true; btn.textContent = '\u21bb Refreshing…'; }
+  try {
+    const resp = await fetch('/api/accounts/refresh', { method: 'POST' });
+    const payload = await resp.json();
+    renderAccounts(payload);
+  } catch (e) {
+    const lead = document.getElementById('accounts-lead');
+    if (lead) lead.textContent = 'CodexBar refresh failed.';
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '\u21bb Refresh accounts'; }
+  scheduleAccountsPoll(180000);
+}
+
 initFooterMeta();
 initSectionNav();
 loadData();
+loadAccounts();
 scheduleAutoRefresh();
 </script>
 </body>
@@ -2247,6 +2513,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
+        elif path == "/api/accounts":
+            payload = account_status()
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         elif path == "/icon.svg":
             icon = find_icon_file()
             if icon is None:
@@ -2267,7 +2542,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/rescan":
+        if path == "/api/accounts/refresh":
+            payload = refresh_accounts_blocking()
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/rescan":
             # Incremental scan: ingest new/changed JSONL without touching
             # existing rows. The DB is append-only and the only durable store
             # of history once Claude Code prunes old transcripts, so we must
@@ -2280,6 +2563,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             result = scanner.scan(
                 db_path=db_path,
                 projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
+                codex_dir=scanner.CODEX_DIR,
+                grok_dir=scanner.GROK_DIR,
                 verbose=False,
             )
             body = json.dumps(result).encode("utf-8")
@@ -2293,12 +2578,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+def account_status():
+    """Return the saved CodexBar summary, and refresh it in the background when old."""
+    payload = codexbar_accounts.read_cache()
+    refreshing = _ACCOUNT_REFRESH_LOCK.locked()
+    if codexbar_accounts.is_stale(payload) and _ACCOUNT_REFRESH_LOCK.acquire(blocking=False):
+        refreshing = True
+
+        def _run():
+            try:
+                codexbar_accounts.refresh()
+            finally:
+                _ACCOUNT_REFRESH_LOCK.release()
+
+        threading.Thread(target=_run, daemon=True).start()
+    payload["refreshing"] = refreshing
+    return payload
+
+
+def refresh_accounts_blocking():
+    """Ask CodexBar now. Waits if a refresh is already running, then reads the result."""
+    with _ACCOUNT_REFRESH_LOCK:
+        payload = codexbar_accounts.refresh()
+    payload["refreshing"] = False
+    return payload
+
+
 def serve(host=None, port=None, surface=None):
     global SURFACE
     if surface:
         SURFACE = surface
     host = host or os.environ.get("HOST", "localhost")
     port = port or int(os.environ.get("PORT", "8080"))
+    # Fill the account cache before the first page load when it is empty.
+    if codexbar_accounts.is_stale(codexbar_accounts.read_cache()):
+        account_status()
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     print(f"Dashboard running at http://{host}:{port}")
     print("Press Ctrl+C to stop.")

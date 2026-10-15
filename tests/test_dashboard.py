@@ -467,11 +467,18 @@ class TestPricingParity(unittest.TestCase):
         import re
         prices = {}
         for match in re.finditer(
-            r"'(claude-[^']+)':\s*\{\s*input:\s*([\d.]+),\s*output:\s*([\d.]+)",
+            r"'(claude-[^']+|deepseek-[^']+|gpt-[^']+|grok[^']+)':\s*\{\s*"
+            r"input:\s*([\d.]+),\s*output:\s*([\d.]+),\s*"
+            r"cache_write:\s*([\d.]+),\s*cache_read:\s*([\d.]+)",
             HTML_TEMPLATE
         ):
-            model, inp, out = match.group(1), float(match.group(2)), float(match.group(3))
-            prices[model] = {"input": inp, "output": out}
+            model = match.group(1)
+            prices[model] = {
+                "input": float(match.group(2)),
+                "output": float(match.group(3)),
+                "cache_write": float(match.group(4)),
+                "cache_read": float(match.group(5)),
+            }
         return prices
 
     def test_all_cli_models_in_dashboard(self):
@@ -484,14 +491,11 @@ class TestPricingParity(unittest.TestCase):
         from cli import PRICING as CLI_PRICING
         js_prices = self._extract_js_pricing()
         for model in CLI_PRICING:
-            self.assertAlmostEqual(
-                CLI_PRICING[model]["input"], js_prices[model]["input"],
-                msg=f"{model} input price mismatch"
-            )
-            self.assertAlmostEqual(
-                CLI_PRICING[model]["output"], js_prices[model]["output"],
-                msg=f"{model} output price mismatch"
-            )
+            for field in ("input", "output", "cache_read", "cache_write"):
+                self.assertAlmostEqual(
+                    CLI_PRICING[model][field], js_prices[model][field],
+                    msg=f"{model} {field} price mismatch"
+                )
 
 
 if __name__ == "__main__":

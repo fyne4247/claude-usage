@@ -20,6 +20,8 @@ VERSION = "1.5.5"
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
+CODEX_DIR = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+GROK_DIR = Path(os.environ.get("GROK_HOME", Path.home() / ".grok"))
 DEFAULT_PROJECTS_DIRS = [PROJECTS_DIR, XCODE_PROJECTS_DIR]
 
 # Higher number = higher priority when choosing a session's primary model.
@@ -127,6 +129,67 @@ def init_db(conn):
     conn.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_message_id
         ON turns(message_id) WHERE message_id IS NOT NULL AND message_id != ''
+    """)
+    # Codex has a separate rollout format, but its normalized usage rows share
+    # this database so the CLI and dashboard can query one provider-neutral view.
+    from codex_usage import init_codex_db
+    init_codex_db(conn)
+    from grok_usage import init_grok_db
+    init_grok_db(conn)
+    conn.executescript("""
+        DROP VIEW IF EXISTS all_usage;
+        DROP VIEW IF EXISTS all_sessions;
+
+        CREATE VIEW IF NOT EXISTS all_usage AS
+        SELECT 'claude' AS provider, session_id, timestamp, model,
+               input_tokens, output_tokens,
+               cache_read_tokens, cache_creation_tokens,
+               0 AS reasoning_output_tokens, tool_name, cwd,
+               is_subagent, agent_id
+        FROM turns
+        UNION ALL
+        SELECT 'codex' AS provider, session_id, timestamp, model,
+               MAX(input_tokens - cached_input_tokens
+                   - cache_write_input_tokens, 0) AS input_tokens,
+               output_tokens,
+               cached_input_tokens AS cache_read_tokens,
+               cache_write_input_tokens AS cache_creation_tokens,
+               reasoning_output_tokens, NULL AS tool_name, cwd,
+               0 AS is_subagent, NULL AS agent_id
+        FROM codex_usage_events
+        UNION ALL
+        SELECT 'grok' AS provider, session_id, timestamp, model,
+               MAX(input_tokens - cached_input_tokens
+                   - cache_write_input_tokens, 0) AS input_tokens,
+               output_tokens,
+               cached_input_tokens AS cache_read_tokens,
+               cache_write_input_tokens AS cache_creation_tokens,
+               reasoning_output_tokens, NULL AS tool_name, cwd,
+               0 AS is_subagent, NULL AS agent_id
+        FROM grok_usage_events;
+
+        CREATE VIEW IF NOT EXISTS all_sessions AS
+        SELECT 'claude' AS provider, session_id, project_name, first_timestamp,
+               last_timestamp, total_input_tokens,
+               total_output_tokens, total_cache_read, total_cache_creation,
+               model, turn_count, git_branch, topic
+        FROM sessions
+        UNION ALL
+        SELECT 'codex' AS provider, session_id, project_name, first_timestamp,
+               last_timestamp,
+               MAX(total_input_tokens - total_cached_input
+                   - total_cache_write_input, 0) AS total_input_tokens,
+               total_output_tokens, total_cached_input, total_cache_write_input,
+               model, turn_count, '' AS git_branch, '' AS topic
+        FROM codex_sessions
+        UNION ALL
+        SELECT 'grok' AS provider, session_id, project_name, first_timestamp,
+               last_timestamp,
+               MAX(total_input_tokens - total_cached_input
+                   - total_cache_write_input, 0) AS total_input_tokens,
+               total_output_tokens, total_cached_input, total_cache_write_input,
+               model, turn_count, '' AS git_branch, '' AS topic
+        FROM grok_sessions;
     """)
     conn.commit()
 
@@ -573,7 +636,8 @@ def insert_turns(conn, turns):
     ])
 
 
-def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
+def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
+         codex_dir=False, grok_dir=False):
     conn = get_db(db_path)
     init_db(conn)
 
@@ -808,6 +872,16 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         """)
         conn.commit()
 
+    codex_result = None
+    if codex_dir is not False:
+        from codex_usage import scan_codex
+        codex_result = scan_codex(conn, codex_home=codex_dir, verbose=verbose)
+
+    grok_result = None
+    if grok_dir is not False:
+        from grok_usage import scan_grok
+        grok_result = scan_grok(conn, grok_home=grok_dir, verbose=verbose)
+
     if verbose:
         print(f"\nScan complete:")
         print(f"  New files:     {new_files}")
@@ -815,10 +889,23 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         print(f"  Skipped files: {skipped_files}")
         print(f"  Turns added:   {total_turns}")
         print(f"  Sessions seen: {len(total_sessions)}")
+        if codex_result is not None:
+            print("  Codex:         "
+                  f"{codex_result['turns']} usage events, "
+                  f"{codex_result['sessions']} sessions")
+        if grok_result is not None:
+            print("  Grok Build:    "
+                  f"{grok_result['turns']} usage events, "
+                  f"{grok_result['sessions']} sessions")
 
     conn.close()
-    return {"new": new_files, "updated": updated_files, "skipped": skipped_files,
-            "turns": total_turns, "sessions": len(total_sessions)}
+    result = {"new": new_files, "updated": updated_files, "skipped": skipped_files,
+              "turns": total_turns, "sessions": len(total_sessions)}
+    if codex_result is not None:
+        result["codex"] = codex_result
+    if grok_result is not None:
+        result["grok"] = grok_result
+    return result
 
 
 if __name__ == "__main__":
