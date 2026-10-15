@@ -24,9 +24,9 @@ CACHE_TTL_SECONDS = 180
 # same login. Those local calls are a subset of the website total, so the
 # dashboard must not add the two dollar amounts together.
 DEEPSEEK_OVERLAP_NOTE = (
-    "The daily and model charts use this website total. DeepSeek calls saved by "
-    "Claude Code are left out of those charts so the same usage is not counted twice. "
-    "The website total is not split by project."
+    "The daily and model charts use this website total for the days it covers. "
+    "Claude Code's DeepSeek log is left out on those days so the same usage is not counted twice. "
+    "Older days still come from the Claude Code log. The website total is not split by project."
 )
 
 DISPLAY_NAMES = {

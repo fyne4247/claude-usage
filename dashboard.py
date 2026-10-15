@@ -697,7 +697,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. The token chart and Total Tokens include every selected model, including ones without a price. Estimated cost includes models with a known price and costs the accounts report. DeepSeek's website total already includes the DeepSeek calls from Claude Code, so the local DeepSeek log is left out of the daily charts when that website total is loaded.</p>
+    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. The token chart and Total Tokens include every selected model, including ones without a price. Estimated cost includes models with a known price and costs the accounts report. DeepSeek's website total already includes the Claude Code calls for the days it covers, so those days are not counted twice. Older DeepSeek days still come from the Claude Code log.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -1321,11 +1321,13 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range. When the DeepSeek website total
-  // is loaded, leave the smaller local DeepSeek log out so it is not added twice.
-  const websiteDeepseek = accountChartRows().some(r => r.provider === 'deepseek');
+  // The website total only covers its own days. Hide the local DeepSeek log
+  // on those days so the same calls are not added twice. Older days stay.
+  const websiteDeepseekDays = new Set(
+    accountChartRows().filter(r => r.provider === 'deepseek').map(r => r.day)
+  );
   const filteredDaily = rawData.daily_by_model.filter(r =>
-    !(websiteDeepseek && isDeepseekModel(r.model)) &&
+    !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
   for (const r of accountChartRows()) {
@@ -1352,7 +1354,7 @@ function applyFilter() {
 
   // Hourly rows (UTC hour) — used for DeepSeek peak-aware model costs + hourly chart
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    !(websiteDeepseek && isDeepseekModel(r.model)) &&
+    !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
 
