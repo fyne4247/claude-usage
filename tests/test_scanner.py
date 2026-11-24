@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
@@ -35,6 +36,23 @@ class TestProjectNameFromCwd(unittest.TestCase):
 
     def test_none(self):
         self.assertEqual(project_name_from_cwd(None), "unknown")
+
+    def test_local_aliases_match_exact_paths_and_directory_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "aliases.json"
+            config.write_text(json.dumps({
+                "~/old/project/**": "new/project",
+                "~/old/project/independent": "other/project",
+                "~/old/project/nested/**": "new/nested",
+            }), encoding="utf-8")
+            with patch("scanner.PROJECT_ALIASES_PATH", config):
+                root = Path.home() / "old" / "project"
+                self.assertEqual(project_name_from_cwd(str(root)), "new/project")
+                self.assertEqual(project_name_from_cwd(str(root / "src")), "new/project")
+                self.assertEqual(project_name_from_cwd(str(root / "independent")), "other/project")
+                self.assertEqual(project_name_from_cwd(str(root / "independent" / "src")), "new/project")
+                self.assertEqual(project_name_from_cwd(str(root / "nested" / "src")), "new/nested")
+                self.assertEqual(project_name_from_cwd(str(root.with_name("project-copy"))), "old/project-copy")
 
 
 def _make_assistant_record(session_id="sess-1", model="claude-sonnet-4-6",

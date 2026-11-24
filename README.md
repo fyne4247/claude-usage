@@ -142,6 +142,10 @@ Codex rollout files contain per-event token deltas and rate-limit snapshots. `co
 
 `dashboard.py` serves a single-page dashboard on `localhost:8080` with Chart.js charts (loaded from CDN). It auto-refreshes every 30 seconds and supports model filtering and a date-range dropdown with bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
+**Export CSV** downloads the daily rows behind the token and cost charts for the selected dates and models. The CSV buttons on individual tables download their full filtered results. **Save PNG** downloads an image of the dashboard, and **Save PDF** opens the browser's print dialog. Choose **Save as PDF** there. Both visual exports use the current filters, expanded sections, and visible table rows.
+
+To keep usage grouped after moving a project, put its working-directory aliases in `~/.claude/usage-project-aliases.json`. The file is a JSON object mapping absolute or `~/` paths to project labels. Append `/**` to a path to include its subdirectories. For example, `{"~/old-work/example/**": "projects/example"}` applies that label when the scanner imports work from the old location.
+
 ---
 
 ## Cost estimates

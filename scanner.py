@@ -8,6 +8,7 @@ import glob
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
+from functools import lru_cache
 
 # Single source of truth for the app version reported by the CLI (`--version`)
 # and the dashboard footer. CHANGELOG.md is the canonical version reference, but
@@ -18,6 +19,9 @@ from datetime import datetime, timezone
 VERSION = "1.5.5"
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
+PROJECT_ALIASES_PATH = Path(os.environ.get(
+    "CLAUDE_USAGE_PROJECT_ALIASES", PROJECTS_DIR.with_name("usage-project-aliases.json")
+))
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 CODEX_DIR = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -284,10 +288,44 @@ def _backfill_topics(conn, jsonl_files):
     return len(titles)
 
 
+@lru_cache(maxsize=1)
+def load_project_aliases(path):
+    """Read optional local working-directory aliases, keyed by project root."""
+    try:
+        aliases = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(aliases, dict) or any(
+        not root or not isinstance(name, str) or not name.strip()
+        for root, name in aliases.items()
+    ):
+        raise ValueError(f"Expected a JSON object of project paths and names in {path}")
+    return {str(Path(root).expanduser()).replace("\\", "/").rstrip("/"): name
+            for root, name in aliases.items()}
+
+
+def project_alias_for_cwd(cwd):
+    if not cwd:
+        return None
+    aliases = load_project_aliases(PROJECT_ALIASES_PATH)
+    path = cwd.replace("\\", "/").rstrip("/")
+    if path in aliases:
+        return aliases[path]
+    while path and aliases:
+        directory = path + "/**"
+        if directory in aliases:
+            return aliases[directory]
+        path = path.rpartition("/")[0]
+    return None
+
+
 def project_name_from_cwd(cwd):
     """Derive a friendly project name from cwd path."""
     if not cwd:
         return "unknown"
+    alias = project_alias_for_cwd(cwd)
+    if alias is not None:
+        return alias
     # Normalize to forward slashes, take last 2 components
     parts = cwd.replace("\\", "/").rstrip("/").split("/")
     if len(parts) >= 2:
@@ -638,6 +676,9 @@ def insert_turns(conn, turns):
 
 def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
          codex_dir=False, grok_dir=False):
+    # Read once before processing files so an invalid alias file aborts before
+    # a per-file scan can swallow the error and advance its offset.
+    load_project_aliases(PROJECT_ALIASES_PATH)
     conn = get_db(db_path)
     init_db(conn)
 

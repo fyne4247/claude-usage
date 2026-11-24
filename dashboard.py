@@ -397,6 +397,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .section-header .section-title { margin-bottom: 0; }
   .export-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 3px 10px; border-radius: 5px; cursor: pointer; font-size: 11px; }
   .export-btn:hover { color: var(--text); border-color: var(--accent); }
+  .dashboard-exports { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+  .dashboard-exports .export-btn { color: var(--text); padding: 5px 10px; font-size: 12px; }
+  .dashboard-exports .export-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .dashboard-exports .export-btn:disabled { opacity: 0.55; cursor: default; }
+  #export-status { color: var(--text); font-size: 12px; }
+  #export-filters { display: none; }
   .table-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 24px; overflow-x: auto; }
   .table-foot { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 12px; }
   .table-foot:empty { margin-top: 0; }
@@ -486,6 +492,39 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   #sec-accounts { scroll-margin-top: calc(var(--jump-h) + 14px); margin-bottom: 24px; }
 
   @media (max-width: 768px) { .charts-grid { grid-template-columns: 1fr; } .chart-card.wide { grid-column: 1; } .account-grid { grid-template-columns: 1fr; } }
+
+  @media print {
+    @page { size: landscape; margin: 10mm; }
+    html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .charts-grid { display: block; }
+    .chart-card { break-inside: avoid; margin-bottom: 16px; }
+    .chart-wrap canvas { max-height: 228px; object-fit: contain; }
+    .stats-row { gap: 10px; margin-bottom: 16px; }
+    .stat-card { padding: 10px; }
+    #sec-accounts { break-inside: auto; }
+    #sec-accounts .account-grid { display: block; }
+    .account-card { margin-bottom: 8px; }
+    #sec-accounts .chart-header, #accounts-lead { break-after: avoid; }
+    .account-card, .stat-card, tr { break-inside: avoid; }
+    .section-header, .section-title { break-after: avoid; }
+  }
+</style>
+<style id="snapshot-styles" media="print">
+  :root { --muted: #a0a0a1; }
+  #filter-bar, #jump-bar, #rescan-btn, #accounts-refresh, .export-btn,
+  .auto-refresh-note, .tz-btn:not(.active), .table-foot, .card-caret, .info-icon, .png-export .header-icon { display: none; }
+  #export-filters { display: block; padding: 10px 24px; color: var(--text); overflow-wrap: anywhere; }
+  .chart-wrap, .chart-wrap.tall { height: auto; }
+  .chart-wrap canvas { max-width: 100%; height: auto !important; }
+  .account-grid { grid-auto-rows: auto; }
+  .account-card { height: auto; overflow: visible; overflow-wrap: anywhere; }
+  .table-card { overflow: visible; }
+  .table-card th, .table-card td { padding: 6px; font-size: 10px; white-space: normal; }
+  .table-card td { overflow-wrap: anywhere; }
+  .table-card td.num, .table-card td.cost { white-space: nowrap; }
+  #sec-sessions td:first-child, #sec-sessions td:nth-child(5) { white-space: nowrap; }
+  .table-card .model-tag { font-size: inherit; }
+  .table-card .topic-cell { min-width: 0; }
 </style>
 </head>
 <body>
@@ -527,7 +566,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <option value="all">All Time</option>
     </select>
   </div>
+  <div class="dashboard-exports" role="group" aria-label="Export dashboard">
+    <span id="export-status" role="status"></span>
+    <button type="button" class="export-btn" id="export-csv" onclick="exportDailyCSV()" title="Download daily usage by model as CSV" disabled>Export CSV</button>
+    <button type="button" class="export-btn" id="export-png" onclick="saveDashboardPNG()" disabled>Save PNG</button>
+    <button type="button" class="export-btn" id="export-pdf" onclick="window.print()" title="Open the print dialog to save a PDF" disabled>Save PDF</button>
+  </div>
 </div>
+<p id="export-filters"></p>
 
 <nav id="jump-bar" aria-label="Jump to section">
   <button class="jump-link" data-target="sec-accounts">Accounts</button>
@@ -618,7 +664,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
   <div class="table-card" id="sec-cost-model" data-card="cost-by-model">
-    <div class="section-title"><span class="card-caret">&#9656;</span>Cost by Model</div>
+    <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Cost by Model</div><button class="export-btn" onclick="exportModelCSV()" title="Export all filtered models to CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
         <th>Model</th>
@@ -732,6 +778,7 @@ let projectSortDir = 'desc';
 let branchSortCol = 'cost';
 let branchSortDir = 'desc';
 let lastFilteredSessions = [];
+let lastDailyUsage = [];
 let lastByModel = [];
 let lastByProject = [];
 let lastByProjectBranch = [];
@@ -1317,6 +1364,12 @@ function sortSessions(sessions) {
 }
 
 // ── Aggregation & filtering ────────────────────────────────────────────────
+function dailyUsageCost(row) {
+  return typeof row.cost === 'number'
+    ? row.cost
+    : calcCost(row.model, row.input, row.output, row.cache_read, row.cache_creation);
+}
+
 function applyFilter() {
   if (!rawData) return;
 
@@ -1324,14 +1377,13 @@ function applyFilter() {
 
   // The website total only covers its own days. Hide the local DeepSeek log
   // on those days so the same calls are not added twice. Older days stay.
-  const websiteDeepseekDays = new Set(
-    accountChartRows().filter(r => r.provider === 'deepseek').map(r => r.day)
-  );
+  const accountRows = accountChartRows();
+  const websiteDeepseekDays = new Set(accountRows.filter(r => r.provider === 'deepseek').map(r => r.day));
   const filteredDaily = rawData.daily_by_model.filter(r =>
     !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
-  for (const r of accountChartRows()) {
+  for (const r of accountRows) {
     if (!selectedModels.has(r.model)) continue;
     if (start && r.day < start) continue;
     if (end && r.day > end) continue;
@@ -1347,9 +1399,7 @@ function applyFilter() {
     d.output         += r.output;
     d.cache_read     += r.cache_read;
     d.cache_creation += r.cache_creation;
-    d.cost           += (typeof r.cost === 'number')
-      ? r.cost
-      : calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation);
+    d.cost           += dailyUsageCost(r);
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
@@ -1378,7 +1428,7 @@ function applyFilter() {
   // in the chart. Keep them in the cost table, and leave them out of Est. Cost
   // so the same dollars are not added twice.
   const dailyCostByProvider = {};
-  for (const r of accountChartRows()) {
+  for (const r of accountRows) {
     if (typeof r.cost !== 'number') continue;
     dailyCostByProvider[r.provider] = (dailyCostByProvider[r.provider] || 0) + r.cost;
   }
@@ -1518,6 +1568,13 @@ function applyFilter() {
   renderProjectCostTable(lastByProject);
   renderProjectBranchCostTable(lastByProjectBranch);
   updateChartGapNotes();
+  lastDailyUsage = filteredDaily;
+  const modelFilter = isDefaultModelSelection(allModelsList) ? 'All models'
+    : [...selectedModels].sort().join(', ') || 'No models';
+  document.getElementById('export-filters').textContent = RANGE_LABELS[selectedRange] + ' · ' + modelFilter;
+  document.getElementById('export-csv').disabled = false;
+  document.getElementById('export-pdf').disabled = false;
+  if (!savingPNG) document.getElementById('export-png').disabled = false;
 }
 
 // ── Renderers ──────────────────────────────────────────────────────────────
@@ -2073,10 +2130,21 @@ function csvField(val) {
   return s;
 }
 
-function csvTimestamp() {
+function exportTimestamp() {
   const d = new Date();
   return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0')
     + '_' + String(d.getHours()).padStart(2,'0') + String(d.getMinutes()).padStart(2,'0');
+}
+
+function downloadExport(blob, filename) {
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function downloadCSV(reportType, header, rows) {
@@ -2085,11 +2153,15 @@ function downloadCSV(reportType, header, rows) {
     lines.push(row.map(csvField).join(','));
   }
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = reportType + '_' + csvTimestamp() + '.csv';
-  a.click();
-  URL.revokeObjectURL(a.href);
+  downloadExport(blob, reportType + '_' + exportTimestamp() + '.csv');
+}
+
+function exportDailyCSV() {
+  const header = ['Date', 'Model', 'Turns', 'Input Tokens', 'Output Tokens', 'Cache Read Tokens', 'Cache Creation Tokens', 'Total Tokens', 'Daily Cost (USD)'];
+  const sorted = [...lastDailyUsage].sort((a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model));
+  const rows = sorted.map(r => [r.day, r.model, r.turns, r.input, r.output, r.cache_read, r.cache_creation,
+    r.input + r.output + r.cache_read + r.cache_creation, dailyUsageCost(r)]);
+  downloadCSV('daily_usage', header, rows);
 }
 
 function exportModelCSV() {
@@ -2138,6 +2210,54 @@ function exportDispatchesCSV() {
   downloadCSV('subagent_dispatches', header, rows);
 }
 
+// Load the renderer only when someone requests a PNG.
+function loadPNGLibrary() {
+  if (window.html2canvas) return Promise.resolve(window.html2canvas);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+    script.integrity = 'sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H';
+    script.crossOrigin = 'anonymous';
+    script.onload = () => resolve(window.html2canvas);
+    script.onerror = () => {
+      script.remove();
+      reject(new Error('Could not load the PNG renderer'));
+    };
+    document.head.appendChild(script);
+  });
+}
+
+let savingPNG = false;
+async function saveDashboardPNG() {
+  if (savingPNG) return;
+  const button = document.getElementById('export-png');
+  const status = document.getElementById('export-status');
+  savingPNG = button.disabled = true;
+  status.textContent = 'Preparing PNG…';
+  try {
+    const render = await loadPNGLibrary();
+    const canvas = await render(document.body, {
+      logging: false,
+      scale: 1,
+      scrollX: 0,
+      scrollY: 0,
+      onclone: doc => {
+        doc.documentElement.classList.add('png-export');
+        doc.getElementById('snapshot-styles').media = 'all';
+      },
+    });
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('The browser could not encode the dashboard image');
+    downloadExport(blob, 'dashboard_' + exportTimestamp() + '.png');
+    status.textContent = '';
+  } catch (error) {
+    status.textContent = 'PNG could not be saved. Try again or save a PDF.';
+    console.error(error);
+  } finally {
+    savingPNG = button.disabled = false;
+  }
+}
+
 // ── Rescan ────────────────────────────────────────────────────────────────
 async function triggerRescan() {
   const btn = document.getElementById('rescan-btn');
@@ -2170,7 +2290,7 @@ async function loadData() {
       if (rawData === null) setTimeout(loadData, 3000);
       return;
     }
-    const refreshNote = rangeIncludesToday(selectedRange) ? '<br>Auto-refresh in 30s' : '';
+    const refreshNote = rangeIncludesToday(selectedRange) ? '<span class="auto-refresh-note"><br>Auto-refresh in 30s</span>' : '';
     const q = d.codex_rate_limit;
     let quotaNote = '';
     if (q && q.used_percent != null) {
