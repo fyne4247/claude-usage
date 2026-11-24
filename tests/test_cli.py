@@ -130,17 +130,17 @@ class TestGetPricing(unittest.TestCase):
 
     def test_deepseek_v4_flash_pricing(self):
         p = get_pricing("deepseek-v4-flash")
-        self.assertAlmostEqual(p["input"], 0.14)
-        self.assertAlmostEqual(p["output"], 0.28)
-        self.assertAlmostEqual(p["cache_read"], 0.0028)
-        self.assertAlmostEqual(p["cache_write"], 0.14)
+        self.assertAlmostEqual(p["input"], 0.15)
+        self.assertAlmostEqual(p["output"], 0.60)
+        self.assertAlmostEqual(p["cache_read"], 0.003)
+        self.assertAlmostEqual(p["cache_write"], 0.15)
 
     def test_deepseek_v4_pro_pricing(self):
         p = get_pricing("deepseek-v4-pro")
-        self.assertAlmostEqual(p["input"], 0.435)
-        self.assertAlmostEqual(p["output"], 0.87)
-        self.assertAlmostEqual(p["cache_read"], 0.003625)
-        self.assertAlmostEqual(p["cache_write"], 0.435)
+        self.assertAlmostEqual(p["input"], 0.66)
+        self.assertAlmostEqual(p["output"], 1.98)
+        self.assertAlmostEqual(p["cache_read"], 0.022)
+        self.assertAlmostEqual(p["cache_write"], 0.66)
 
     def test_deepseek_legacy_names_map_to_flash(self):
         for model in ("deepseek-chat", "deepseek-reasoner"):
@@ -149,8 +149,8 @@ class TestGetPricing(unittest.TestCase):
             self.assertAlmostEqual(p["output"], 0.28, msg=model)
 
     def test_deepseek_substring_fallback(self):
-        self.assertAlmostEqual(get_pricing("custom-deepseek-pro-x")["input"], 0.435)
-        self.assertAlmostEqual(get_pricing("my-deepseek-flash")["input"], 0.14)
+        self.assertAlmostEqual(get_pricing("custom-deepseek-pro-x")["input"], 0.66)
+        self.assertAlmostEqual(get_pricing("my-deepseek-flash")["input"], 0.15)
 
 
 class TestDeepseekPeakHours(unittest.TestCase):
@@ -245,26 +245,48 @@ class TestCalcCost(unittest.TestCase):
                                900_000 * 0.30 / 1_000_000)
 
     def test_deepseek_flash_valley_cost(self):
-        # 1M cache-miss input @ $0.14 + 1M output @ $0.28 = $0.42 (valley)
+        # 1M cache-miss input @ $0.15 + 1M output @ $0.60 = $0.75 (valley)
         cost = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=12)
-        self.assertAlmostEqual(cost, 0.42)
+        self.assertAlmostEqual(cost, 0.75)
 
     def test_deepseek_flash_peak_doubles(self):
         valley = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=12)
         peak = calc_cost("deepseek-v4-flash", 1_000_000, 1_000_000, 0, 0, hour_utc=7)
         self.assertAlmostEqual(peak, valley * DEEPSEEK_PEAK_MULTIPLIER)
-        self.assertAlmostEqual(peak, 0.84)
+        self.assertAlmostEqual(peak, 1.50)
 
     def test_deepseek_pro_cache_hit_peak(self):
-        # 1M cache hits @ $0.003625 peak = 0.00725
+        # 1M cache hits @ $0.022 off-peak, doubled
         cost = calc_cost("deepseek-v4-pro", 0, 0, 1_000_000, 0, hour_utc=2)
-        self.assertAlmostEqual(cost, 0.003625 * 2)
+        self.assertAlmostEqual(cost, 0.022 * 2)
 
     def test_claude_unaffected_by_peak_hour(self):
         a = calc_cost("claude-sonnet-4-6", 1_000_000, 0, 0, 0, hour_utc=7)
         b = calc_cost("claude-sonnet-4-6", 1_000_000, 0, 0, 0, hour_utc=12)
         self.assertAlmostEqual(a, b)
         self.assertAlmostEqual(a, 3.00)
+
+
+class TestRecordedRequestCost(unittest.TestCase):
+    def test_mixed_cache_durations(self):
+        cost = cli.turn_cost("claude-opus-4-6", 0, 0, 0, 1000, None, 600, None)
+        self.assertAlmostEqual(cost, (400 * 6.25 + 600 * 10) / 1_000_000)
+
+    def test_context_threshold_counts_cached_input(self):
+        short = cli.turn_cost("gpt-6.1-sol", 2000, 100, 270000, 0, None, 0, None)
+        long = cli.turn_cost("gpt-6.1-sol", 2001, 100, 270000, 0, None, 0, None)
+        self.assertAlmostEqual(short, (2000 * 2 + 100 * 10 + 270000 * 0.1) / 1_000_000)
+        self.assertAlmostEqual(long, (2001 * 4 + 100 * 15 + 270000 * 0.2) / 1_000_000)
+
+    def test_reported_cost_including_zero_takes_precedence(self):
+        for ticks in (0, 2_500_000_000):
+            self.assertEqual(cli.turn_cost("grok-4.5", 1000, 0, 0, 0, None, None, ticks), ticks / 1e10)
+
+    def test_historical_deepseek_tariffs(self):
+        for stamp, expected in (("2026-07-22T07:00:00Z", 0.14), ("2026-08-18T07:00:00Z", 0.44),
+                                ("2026-09-22T07:00:00Z", 0.30), ("2026-10-04T07:00:00Z", 0.15)):
+            with self.subTest(stamp=stamp):
+                self.assertAlmostEqual(calc_cost("deepseek-v4-flash", 1_000_000, 0, 0, 0, timestamp=stamp), expected)
 
 
 class TestFmt(unittest.TestCase):

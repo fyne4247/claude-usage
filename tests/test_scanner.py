@@ -558,6 +558,24 @@ class TestScanIncrementalUpdate(unittest.TestCase):
                                            timestamp="2026-04-08T09:10:00Z",
                                            input_tokens=300, output_tokens=150) + "\n")
 
+    def test_existing_turn_duration_recovered_once_without_changing_tokens(self):
+        row = json.loads(_make_assistant_record(message_id="msg-original", cache_creation=12))
+        row["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": 8}
+        self.filepath.write_text(json.dumps(row) + "\n")
+        def rescan():
+            scan(projects_dir=self.projects_dir, db_path=self.db_path, verbose=False)
+
+        rescan()
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT cache_write_1h FROM turns").fetchone(), (8,))
+            db.execute("UPDATE turns SET cache_write_1h=NULL")
+            db.execute("UPDATE processed_files SET cache_duration_checked=0")
+        rescan()
+        rescan()
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT cache_creation_tokens, cache_write_1h FROM turns").fetchall(), [(12, 8)])
+            self.assertEqual(db.execute("SELECT cache_duration_checked FROM processed_files").fetchone(), (1,))
+
     def test_no_duplicate_turns_on_update(self):
         """Growing a file must add only new turns, not re-insert old ones."""
         self._write_initial()

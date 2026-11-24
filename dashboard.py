@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from pathlib import Path
 from datetime import datetime
 
+from cli import turn_cost
 import codexbar_accounts
 
 _ACCOUNT_REFRESH_LOCK = threading.Lock()
@@ -48,6 +49,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # so this is a cheap no-op once migrated.
     init_db(conn)
 
+    conn.create_function("turn_cost", 8, turn_cost)
     # ── All models (for filter UI) ────────────────────────────────────────────
     # GROUP BY uses the normalised expression too so NULL and '' don't end up
     # as two separate "unknown" rows.
@@ -68,6 +70,8 @@ def get_dashboard_data(db_path=DB_PATH):
             SUM(output_tokens)         as output,
             SUM(cache_read_tokens)     as cache_read,
             SUM(cache_creation_tokens) as cache_creation,
+            SUM(turn_cost(model, input_tokens, output_tokens, cache_read_tokens,
+                          cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost,
             COUNT(*)                   as turns
         FROM all_usage
         GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown')
@@ -82,6 +86,7 @@ def get_dashboard_data(db_path=DB_PATH):
         "cache_read":     r["cache_read"] or 0,
         "cache_creation": r["cache_creation"] or 0,
         "turns":          r["turns"] or 0,
+        "cost":           r["cost"],
     } for r in daily_rows]
 
     # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
@@ -120,8 +125,11 @@ def get_dashboard_data(db_path=DB_PATH):
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
             total_cache_read, total_cache_creation, model, turn_count,
-            git_branch, topic
+            git_branch, topic, costs.cost AS cost
         FROM all_sessions
+        LEFT JOIN (SELECT provider, session_id, SUM(turn_cost(model, input_tokens, output_tokens, cache_read_tokens,
+                          cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost
+                   FROM all_usage GROUP BY provider, session_id) costs USING (provider, session_id)
         ORDER BY last_timestamp DESC
     """).fetchall()
 
@@ -137,6 +145,7 @@ def get_dashboard_data(db_path=DB_PATH):
             # Full id: the table truncates for display, but the CSV export
             # needs the whole thing (an 8-char prefix isn't uniquely useful).
             "session_id":    r["session_id"],
+            "cost": r["cost"],
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
             "topic":         r["topic"] or "",
@@ -197,6 +206,8 @@ def get_dashboard_data(db_path=DB_PATH):
             t.agent_id                               as agent_id,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
+            SUM(turn_cost(t.model, t.input_tokens, t.output_tokens, t.cache_read_tokens,
+                          t.cache_creation_tokens, t.timestamp, t.cache_write_1h, t.cost_usd_ticks)) AS cost,
             MIN(t.timestamp)                         as start_ts,
             SUM(t.input_tokens)                      as input,
             SUM(t.output_tokens)                     as output,
@@ -229,6 +240,7 @@ def get_dashboard_data(db_path=DB_PATH):
         "duration_ms":    r["duration_ms"],
         "tool_uses":      r["tool_uses"],
         "status":         r["status"],
+        "cost":           r["cost"],
     } for r in top_dispatch_rows]
 
     rate_limit_row = conn.execute("""
@@ -584,6 +596,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       Graphs <span class="jump-caret">&#9662;</span>
     </button>
     <div class="jump-panel">
+      <button class="jump-link" data-target="sec-total">Daily total</button>
       <button class="jump-link" data-target="sec-daily">Daily tokens</button>
       <button class="jump-link" data-target="sec-daily-cost">Daily cost</button>
       <button class="jump-link" data-target="sec-hourly">Distribution</button>
@@ -610,11 +623,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="container">
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
+    <div class="chart-card wide" id="sec-total" data-card="daily-total">
+      <h2><span class="card-caret">&#9656;</span>Total Token Usage per Day</h2>
+      <p class="chart-scope-note">Local logs use UTC dates. Account totals use the dates each provider reports. Gaps indicate days without a usage record for the selected models.</p>
+      <div class="chart-wrap"><canvas id="chart-total"></canvas></div>
+    </div>
     <div class="chart-card wide" id="sec-daily" data-card="daily">
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
       <p class="chart-gap-note" data-gap="tokens"></p>
       <p class="chart-scope-note">Every selected model is included, even when it does not have a price.</p>
-      <p class="chart-scope-note">Cache reads include Claude, Codex, Grok, and older DeepSeek days. Cache writes are Claude only. DeepSeek’s website days are one total, so those tokens stay in Input.</p>
+      <p class="chart-scope-note">A cache read counts earlier text a model reused. Input counts the prompt tokens each source reports separately from its known cache reads and writes. DeepSeek’s website reports a daily total without a breakdown. It appears in purple.</p>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
     <div class="chart-card wide" id="sec-daily-cost" data-card="daily-cost">
@@ -673,6 +691,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <th class="sortable" onclick="setModelSort('output')">Output <span class="sort-icon" id="msort-output"></span></th>
         <th class="sortable" onclick="setModelSort('cache_read')">Cache Read <span class="sort-icon" id="msort-cache_read"></span></th>
         <th class="sortable" onclick="setModelSort('cache_creation')">Cache Creation <span class="sort-icon" id="msort-cache_creation"></span></th>
+        <th>Provider Total (Unsplit)</th>
         <th class="sortable" onclick="setModelSort('cost')">Est. Cost <span class="sort-icon" id="msort-cost"></span></th>
       </tr></thead>
       <tbody id="model-cost-body"></tbody>
@@ -744,7 +763,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) and DeepSeek API pricing (<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank">api-docs.deepseek.com</a>) as of July 2026. Billable models: <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, <em>haiku</em>, <em>deepseek</em>. DeepSeek peak hours (2× all rates): UTC 01:00–04:00 &amp; 06:00–10:00 ≈ EST 8–11pm &amp; 1–5am · EDT 9pm–midnight &amp; 2–6am. Session/project costs use valley rates when hour is unknown. Actual Max/Pro subscription costs differ from API pricing. The token chart and Total Tokens include every selected model, including ones without a price. Estimated cost includes models with a known price and costs the accounts report. DeepSeek's website total already includes the Claude Code calls for the days it covers, so those days are not counted twice. Older DeepSeek days still come from the Claude Code log.</p>
+    <p>Daily totals include all selected models with dated usage. DeepSeek reports one combined token count. Its account total takes precedence over local DeepSeek logs on covered days. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -862,6 +881,13 @@ function tzDisplayName(tzMode) {
 const PRICING = {
   // Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
   // (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
+  'claude-fable-5-2': { input: 8, output: 40, cache_write: 10, cache_read: 0.2 },
+  'claude-fable-5-1': { input: 10, output: 50, cache_write: 12.5, cache_read: 0.25 },
+  'claude-opus-5-5': { input: 4, output: 20, cache_write: 5, cache_read: 0.2 },
+  'claude-opus-5': { input: 5, output: 25, cache_write: 6.25, cache_read: 0.5 },
+  'claude-sonnet-5-5': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.1 },
+  'claude-sonnet-5': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.2 },
+  'claude-haiku-5-5': { input: 0.1, output: 0.5, cache_write: 0.125, cache_read: 0.01 },
   'claude-fable-5':    { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
   'claude-mythos-5':   { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
   'claude-opus-4-8':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
@@ -875,11 +901,17 @@ const PRICING = {
   'claude-haiku-4-6':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
   'claude-haiku-4-5':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
   // DeepSeek V4 — input = cache miss, cache_read = cache hit; cache_write → miss.
-  'deepseek-v4-pro':   { input: 0.435, output: 0.87, cache_write: 0.435, cache_read: 0.003625 },
-  'deepseek-v4-flash': { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
+  'deepseek-v4-pro': { input: 0.66, output: 1.98, cache_write: 0.66, cache_read: 0.022 },
+  'deepseek-v4-flash': { input: 0.15, output: 0.6, cache_write: 0.15, cache_read: 0.003 },
   'deepseek-chat':     { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
   'deepseek-reasoner': { input: 0.14,  output: 0.28, cache_write: 0.14,  cache_read: 0.0028 },
-  // OpenAI current Standard short-context rates, per 1M tokens (Sep 2026).
+  // OpenAI current Standard short-context rates, per 1M tokens.
+  'gpt-6.2-astra': { input: 8, output: 40, cache_write: 10, cache_read: 0.4 },
+  'gpt-6.2-sol': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.1 },
+  'gpt-6.1-sol': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.1 },
+  'gpt-6.1-terra': { input: 1, output: 5, cache_write: 1.25, cache_read: 0.05 },
+  'gpt-6-sol': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.2 },
+  'gpt-6-luna': { input: 0.1, output: 0.5, cache_write: 0.125, cache_read: 0.01 },
   'gpt-6-astra':   { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
   'gpt-5.6-sol':   { input: 4.00,  output: 20.00, cache_write: 5.00,  cache_read: 0.40 },
   'gpt-5.6-terra': { input: 2.00,  output: 12.00, cache_write: 2.50,  cache_read: 0.20 },
@@ -904,13 +936,7 @@ function deepseekIsPeak(hourUtc) {
 }
 
 function isBillable(model) {
-  if (!model) return false;
-  const m = model.toLowerCase();
-  return m.includes('fable') || m.includes('mythos') ||
-         m.includes('opus') || m.includes('sonnet') || m.includes('haiku') ||
-         m.includes('deepseek') || m.includes('gpt-5.') || m.includes('gpt-6.') ||
-         m.includes('grok-4.5') ||
-         m.includes('grok-build-0.1') || m.includes('grok-build-latest');
+  return getPricing(model) !== null;
 }
 
 function isAnthropicModel(model) {
@@ -920,8 +946,8 @@ function isAnthropicModel(model) {
 function getPricing(model) {
   if (!model) return null;
   if (PRICING[model]) return PRICING[model];
-  for (const key of Object.keys(PRICING)) {
-    if (model.startsWith(key)) return PRICING[key];
+  for (const key of Object.keys(PRICING).sort((a, b) => b.length - a.length)) {
+    if (model.startsWith(key + "-")) return PRICING[key];
   }
   const m = model.toLowerCase();
   if (m.includes('fable') || m.includes('mythos')) return PRICING['claude-fable-5'];
@@ -1047,7 +1073,7 @@ Chart.defaults.plugins.tooltip.callbacks.labelColor = (ctx) => {
 // series the user toggled off. We track hidden series by label per chart and
 // reapply on rebuild: dataset charts via `dataset.hidden`, the doughnut via
 // per-slice data visibility (see applyModelHidden).
-const hiddenSeries = { daily: new Set(), cost: new Set(), hourly: new Set(), project: new Set(), model: new Set(), subagent: new Set() };
+const hiddenSeries = { total: new Set(), daily: new Set(), cost: new Set(), hourly: new Set(), project: new Set(), model: new Set(), subagent: new Set() };
 function legendToggle(key) {
   return (e, item, legend) => {
     const ci = legend.chart;
@@ -1191,18 +1217,9 @@ function accountChartRows() {
   return rows;
 }
 
-function accountModelCosts() {
-  const rows = [];
-  for (const provider of (lastAccounts && lastAccounts.providers) || []) {
-    for (const row of provider.model_costs || []) rows.push(row);
-  }
-  return rows;
-}
-
 function accountModelNames() {
   const names = new Set();
   accountChartRows().forEach(row => { if (row.model) names.add(row.model); });
-  accountModelCosts().forEach(row => { if (row.model) names.add(row.model); });
   return [...names];
 }
 
@@ -1348,8 +1365,8 @@ function sortSessions(sessions) {
   return [...sessions].sort((a, b) => {
     let av, bv;
     if (sessionSortCol === 'cost') {
-      av = calcCost(a.model, a.input, a.output, a.cache_read, a.cache_creation);
-      bv = calcCost(b.model, b.input, b.output, b.cache_read, b.cache_creation);
+      av = dailyUsageCost(a);
+      bv = dailyUsageCost(b);
     } else if (sessionSortCol === 'duration_min') {
       av = parseFloat(a.duration_min) || 0;
       bv = parseFloat(b.duration_min) || 0;
@@ -1364,6 +1381,14 @@ function sortSessions(sessions) {
 }
 
 // ── Aggregation & filtering ────────────────────────────────────────────────
+function totalTokens(row) {
+  return row.input + row.output + row.cache_read + row.cache_creation + (row.unclassified || 0);
+}
+
+function hasUsageCost(row) {
+  return typeof row.cost === 'number' || isBillable(row.model);
+}
+
 function dailyUsageCost(row) {
   return typeof row.cost === 'number'
     ? row.cost
@@ -1393,66 +1418,36 @@ function applyFilter() {
   // Daily chart: aggregate by day. Account rows already carry the provider's own cost.
   const dailyMap = {};
   for (const r of filteredDaily) {
-    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
+    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, unclassified: 0, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
     const d = dailyMap[r.day];
     d.input          += r.input;
     d.output         += r.output;
     d.cache_read     += r.cache_read;
     d.cache_creation += r.cache_creation;
+    d.unclassified   += r.unclassified || 0;
     d.cost           += dailyUsageCost(r);
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
-  // Hourly rows (UTC hour) — used for DeepSeek peak-aware model costs + hourly chart
+  // Hourly rows (UTC hour) — used for the hourly chart
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
     !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
 
-  // By model: tokens from daily data; costs from hourly buckets (peak-aware for DeepSeek)
+  // Each local daily cost already includes its per-turn cache duration and UTC hour.
   const modelMap = {};
   for (const r of filteredDaily) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, unclassified: 0 };
     const m = modelMap[r.model];
     m.input          += r.input;
     m.output         += r.output;
     m.cache_read     += r.cache_read;
     m.cache_creation += r.cache_creation;
     m.turns          += r.turns;
-    if (typeof r.cost === 'number') {
-      m.cost += r.cost;
-      m._costFromHourly = true;
-    }
-  }
-  // Spend-by-model rows are a split of a provider daily total that is already
-  // in the chart. Keep them in the cost table, and leave them out of Est. Cost
-  // so the same dollars are not added twice.
-  const dailyCostByProvider = {};
-  for (const r of accountRows) {
-    if (typeof r.cost !== 'number') continue;
-    dailyCostByProvider[r.provider] = (dailyCostByProvider[r.provider] || 0) + r.cost;
-  }
-  for (const row of accountModelCosts()) {
-    if (!selectedModels.has(row.model)) continue;
-    if (!modelMap[row.model]) modelMap[row.model] = { model: row.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: true };
-    modelMap[row.model].cost += row.cost || 0;
-    modelMap[row.model]._costFromHourly = true;
-    if ((dailyCostByProvider[row.provider] || 0) > 0) modelMap[row.model]._costBreakdown = true;
-  }
-  for (const r of hourlySrc) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, _costFromHourly: false };
-    modelMap[r.model].cost += calcCost(
-      r.model,
-      r.input || 0, r.output || 0, r.cache_read || 0, r.cache_creation || 0,
-      r.hour
-    );
-    modelMap[r.model]._costFromHourly = true;
-  }
-  // Fallback for models with no hourly rows: flat/valley rates
-  for (const m of Object.values(modelMap)) {
-    if (!m._costFromHourly) {
-      m.cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
-    }
+    m.unclassified += r.unclassified || 0;
+    m.cost += dailyUsageCost(r);
+    m.hasCost = Boolean(m.hasCost || hasUsageCost(r));
   }
 
   // Filter sessions by model + date range
@@ -1466,11 +1461,9 @@ function applyFilter() {
   }
 
   const byModel = Object.values(modelMap).sort((a, b) =>
-    (b.input + b.output + b.cache_read + b.cache_creation) -
-    (a.input + a.output + a.cache_read + a.cache_creation));
+    totalTokens(b) - totalTokens(a));
 
   // By project: aggregate from filtered sessions
-  // (session-level hour unknown → valley rates for DeepSeek; model totals above are peak-aware)
   const projMap = {};
   for (const s of filteredSessions) {
     if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
@@ -1481,7 +1474,7 @@ function applyFilter() {
     p.cache_creation += s.cache_creation;
     p.turns          += s.turns;
     p.sessions++;
-    p.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    p.cost += dailyUsageCost(s);
   }
   const byProject = Object.values(projMap).sort((a, b) =>
     (b.input + b.output + b.cache_read + b.cache_creation) -
@@ -1499,7 +1492,7 @@ function applyFilter() {
     pb.cache_creation += s.cache_creation;
     pb.turns          += s.turns;
     pb.sessions++;
-    pb.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    pb.cost += dailyUsageCost(s);
   }
   const byProjectBranch = Object.values(projBranchMap).sort((a, b) => b.cost - a.cost);
 
@@ -1511,7 +1504,8 @@ function applyFilter() {
     output:         byModel.reduce((s, m) => s + m.output, 0),
     cache_read:     byModel.reduce((s, m) => s + m.cache_read, 0),
     cache_creation: byModel.reduce((s, m) => s + m.cache_creation, 0),
-    cost:           byModel.reduce((s, m) => s + (m._costBreakdown ? 0 : (m.cost || 0)), 0),
+    cost:           daily.reduce((sum, day) => sum + day.cost, 0),
+    unclassified:   daily.reduce((sum, day) => sum + day.unclassified, 0),
     subagent_tokens: (rawData.subagent_by_type || [])
       .filter(r => selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end))
       .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
@@ -1552,9 +1546,10 @@ function applyFilter() {
 
   renderStats(totals);
   renderDailyChart(daily);
-  renderDailyCostChart(daily);
+  renderDailySeries(daily, true);
+  renderDailySeries(daily, false);
   renderHourlyChart(hourlyAgg);
-  renderModelChart(byModel.filter(m => (m.input + m.output + m.cache_read + m.cache_creation) > 0));
+  renderModelChart(byModel.filter(m => totalTokens(m) > 0));
   renderProjectChart(byProject);
   renderSubagentChart(byAgentType);
   lastFilteredDispatches = filteredDispatches;
@@ -1583,12 +1578,13 @@ function renderStats(t) {
   const stats = [
     { label: 'Sessions',       value: t.sessions.toLocaleString(), sub: rangeLabel },
     { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
-    { label: 'Input Tokens',   value: fmt(t.input),                sub: 'excludes counted cache reads · ' + rangeLabel },
+    { label: 'Input Tokens', value: fmt(t.input),                sub: 'reported input · ' + rangeLabel },
     { label: 'Output Tokens',  value: fmt(t.output),               sub: rangeLabel },
     { label: 'Subagent Tokens', value: fmt(t.subagent_tokens || 0), sub: 'included in totals' },
-    { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'Claude, Codex, Grok, older DeepSeek' },
-    { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'Claude only' },
-    { label: 'Total Tokens',   value: fmt(t.input + t.output + t.cache_read + t.cache_creation), sub: 'all selected models · ' + rangeLabel },
+    { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'identified cached input' },
+    { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'identified cache writes' },
+    ...(t.unclassified ? [{ label: 'Provider total (unsplit)', value: fmt(t.unclassified), sub: 'DeepSeek website' }] : []),
+    { label: 'Total Tokens',   value: fmt(totalTokens(t)), sub: 'all selected models · ' + rangeLabel },
     { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'known prices and reported costs · ' + rangeLabel, color: C.green },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
@@ -1717,10 +1713,11 @@ function renderDailyChart(daily) {
     data: {
       labels: daily.map(d => d.day),
       datasets: [
-        { label: 'Input',          hidden: hiddenSeries.daily.has('Input'),          data: daily.map(d => d.input),          backgroundColor: TOKEN_COLORS.input,          hoverBackgroundColor: TOKEN_HOVER.input,          stack: 'io',    yAxisID: 'y1' },
-        { label: 'Output',         hidden: hiddenSeries.daily.has('Output'),         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         hoverBackgroundColor: TOKEN_HOVER.output,         stack: 'io',    yAxisID: 'y1' },
-        { label: 'Cache Read',     hidden: hiddenSeries.daily.has('Cache Read'),     data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     hoverBackgroundColor: TOKEN_HOVER.cache_read,     stack: 'cache', yAxisID: 'y' },
-        { label: 'Cache Creation', hidden: hiddenSeries.daily.has('Cache Creation'), data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, hoverBackgroundColor: TOKEN_HOVER.cache_creation, stack: 'cache', yAxisID: 'y' },
+        { label: 'Input',          hidden: hiddenSeries.daily.has('Input'),          data: daily.map(d => d.input),          backgroundColor: TOKEN_COLORS.input,          hoverBackgroundColor: TOKEN_HOVER.input,          stack: 'tokens' },
+        { label: 'Output',         hidden: hiddenSeries.daily.has('Output'),         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         hoverBackgroundColor: TOKEN_HOVER.output,         stack: 'tokens' },
+        { label: 'Cache Read',     hidden: hiddenSeries.daily.has('Cache Read'),     data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     hoverBackgroundColor: TOKEN_HOVER.cache_read,     stack: 'tokens' },
+        { label: 'Cache Creation', hidden: hiddenSeries.daily.has('Cache Creation'), data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, hoverBackgroundColor: TOKEN_HOVER.cache_creation, stack: 'tokens' },
+        { label: 'Provider total (unsplit)', hidden: hiddenSeries.daily.has('Provider total (unsplit)'), data: daily.map(d => d.unclassified), backgroundColor: C.purple, stack: 'tokens' },
       ]
     },
     options: {
@@ -1731,35 +1728,50 @@ function renderDailyChart(daily) {
       },
       scales: {
         x:  { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
-        y:  { position: 'left',  ticks: { color: C.green,  callback: v => fmt(v) },         grid: { color: C.border },          title: { display: true, text: 'Cache',         color: C.green } },
-        y1: { position: 'right', ticks: { color: C.blue,   callback: v => fmt(v) },         grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: C.blue } },
+        y: { beginAtZero: true, stacked: true, ticks: { color: C.axis, callback: fmt }, grid: { color: C.border }, title: { display: true, text: 'Tokens', color: C.axis } },
       }
     }
   });
 }
 
-function renderDailyCostChart(daily) {
-  const canvas = document.getElementById('chart-daily-cost');
+function renderDailySeries(daily, showTokens) {
+  const key = showTokens ? 'total' : 'cost';
+  const label = showTokens ? 'Total tokens' : 'Est. Cost';
+  let days = daily.map(d => d.day);
+  const values = daily.map(d => showTokens ? totalTokens(d) : d.cost);
+  let points = values;
+  if (showTokens && days.length) {
+    const byDate = new Map(days.map((day, i) => [day, values[i]]));
+    const last = Date.parse(days[days.length - 1] + 'T00:00:00Z');
+    const date = new Date(days[0] + 'T00:00:00Z');
+    days = [];
+    while (date.getTime() <= last) {
+      days.push(date.toISOString().slice(0, 10));
+      date.setUTCDate(date.getUTCDate() + 1);
+    }
+    points = days.map(day => byDate.get(day) ?? null);
+  }
+  const canvas = document.getElementById(showTokens ? 'chart-total' : 'chart-daily-cost');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
-  if (charts.cost) charts.cost.destroy();
-  charts.cost = new Chart(ctx, {
+  if (charts[key]) charts[key].destroy();
+  charts[key] = new Chart(ctx, {
     type: 'line',
     data: {
-      labels: daily.map(d => d.day),
+      labels: days,
       datasets: [
-        { label: 'Est. Cost', hidden: hiddenSeries.cost.has('Est. Cost'), data: daily.map(d => d.cost), borderColor: C.accent, backgroundColor: 'transparent', pointBackgroundColor: C.accent, pointRadius: 3, tension: 0.3 },
+        { label, hidden: hiddenSeries[key].has(label), data: points, borderColor: C.accent, backgroundColor: 'transparent', pointBackgroundColor: C.accent, pointRadius: 3, tension: 0 },
       ]
     },
     options: {
       responsive: true, maintainAspectRatio: false, resizeDelay: 150,
       plugins: {
-        legend: { onClick: legendToggle('cost'), labels: { color: C.axis, boxWidth: 12 } },
-        tooltip: { callbacks: { label: item => ` Est. Cost: ${fmtCost(item.raw)}` } }
+        legend: { onClick: legendToggle(key), labels: { color: C.axis, boxWidth: 12 } },
+        tooltip: { callbacks: { label: item => label + ": " + (showTokens ? item.raw.toLocaleString() : fmtCost(item.raw)) } }
       },
       scales: {
         x: { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
-        y: { beginAtZero: true, ticks: { color: C.accent, callback: v => '$' + Number(v).toFixed(2) }, grid: { color: C.border }, title: { display: true, text: 'Est. Cost', color: C.accent } },
+        y: { beginAtZero: true, ticks: { color: C.accent, callback: v => showTokens ? fmt(v) : '$' + Number(v).toFixed(2) }, grid: { color: C.border }, title: { display: true, text: label, color: C.accent } },
       }
     }
   });
@@ -1773,7 +1785,7 @@ function renderModelChart(byModel) {
     type: 'doughnut',
     data: {
       labels: byModel.map(m => m.model),
-      datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: MODEL_COLORS, hoverBackgroundColor: MODEL_COLORS, hoverOffset: 8, borderWidth: 2, borderColor: C.card, hoverBorderColor: C.card }]
+      datasets: [{ data: byModel.map(totalTokens), backgroundColor: MODEL_COLORS, hoverBackgroundColor: MODEL_COLORS, hoverOffset: 8, borderWidth: 2, borderColor: C.card, hoverBorderColor: C.card }]
     },
     options: {
       responsive: true, maintainAspectRatio: false, resizeDelay: 150,
@@ -1871,8 +1883,8 @@ function renderTopDispatches(rows) {
   const shown = rows.slice(0, shownCount(dispatchesLimit, rows.length));
   body.innerHTML = shown.map(d => {
     const tokensTotal = d.input + d.output + d.cache_read + d.cache_creation;
-    const cost = calcCost(d.model, d.input, d.output, d.cache_read, d.cache_creation);
-    const costCell = isBillable(d.model)
+    const cost = dailyUsageCost(d);
+    const costCell = hasUsageCost(d)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     const col = colorForAgentType(d.agent_type);
@@ -1942,8 +1954,8 @@ function lessDispatchRows(){ dispatchesLimit = TABLE_STEPS[0]; renderTopDispatch
 function renderSessionsTable(sessions) {
   const shown = sessions.slice(0, shownCount(sessionsLimit, sessions.length));
   document.getElementById('sessions-body').innerHTML = shown.map(s => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    const costCell = isBillable(s.model)
+    const cost = dailyUsageCost(s);
+    const costCell = hasUsageCost(s)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     const titleCell = s.topic
@@ -2010,7 +2022,7 @@ function renderModelCostTable(byModel) {
   document.getElementById('model-cost-body').innerHTML = shown.map(m => {
     const cost = modelEstCost(m);
     // A reported account cost is real even when we have no price table for the model.
-    const costCell = (isBillable(m.model) || cost)
+    const costCell = m.hasCost
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     return `<tr>
@@ -2020,6 +2032,7 @@ function renderModelCostTable(byModel) {
       <td class="num">${fmt(m.output)}</td>
       <td class="num">${fmt(m.cache_read)}</td>
       <td class="num">${fmt(m.cache_creation)}</td>
+      <td class="num">${fmt(m.unclassified || 0)}</td>
       ${costCell}
     </tr>`;
   }).join('');
@@ -2157,18 +2170,18 @@ function downloadCSV(reportType, header, rows) {
 }
 
 function exportDailyCSV() {
-  const header = ['Date', 'Model', 'Turns', 'Input Tokens', 'Output Tokens', 'Cache Read Tokens', 'Cache Creation Tokens', 'Total Tokens', 'Daily Cost (USD)'];
+  const header = ['Date', 'Model', 'Turns', 'Input Tokens', 'Output Tokens', 'Cache Read Tokens', 'Cache Creation Tokens', 'Provider Total (Unsplit)', 'Total Tokens', 'Daily Cost (USD)'];
   const sorted = [...lastDailyUsage].sort((a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model));
   const rows = sorted.map(r => [r.day, r.model, r.turns, r.input, r.output, r.cache_read, r.cache_creation,
-    r.input + r.output + r.cache_read + r.cache_creation, dailyUsageCost(r)]);
+    r.unclassified || 0, totalTokens(r), hasUsageCost(r) ? dailyUsageCost(r) : '']);
   downloadCSV('daily_usage', header, rows);
 }
 
 function exportModelCSV() {
-  const header = ['Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Provider Total (Unsplit)', 'Est. Cost'];
   const rows = sortModels(lastByModel).map(m => {
     const cost = modelEstCost(m);
-    return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, cost.toFixed(4)];
+    return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, m.unclassified || 0, m.hasCost ? cost.toFixed(4) : ''];
   });
   downloadCSV('cost_by_model', header, rows);
 }
@@ -2176,8 +2189,8 @@ function exportModelCSV() {
 function exportSessionsCSV() {
   const header = ['Session', 'Project', 'Title', 'Last Active', 'Duration (min)', 'Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
   const rows = lastFilteredSessions.map(s => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    return [s.session_id, s.project, s.topic, s.last, s.duration_min, s.model, s.turns, s.input, s.output, s.cache_read, s.cache_creation, cost.toFixed(4)];
+    const cost = dailyUsageCost(s);
+    return [s.session_id, s.project, s.topic, s.last, s.duration_min, s.model, s.turns, s.input, s.output, s.cache_read, s.cache_creation, hasUsageCost(s) ? cost.toFixed(4) : ''];
   });
   downloadCSV('sessions', header, rows);
 }
@@ -2202,10 +2215,10 @@ function exportDispatchesCSV() {
   const header = ['Type', 'Agent ID', 'Started', 'Model', 'Turns', 'Tool Uses', 'Duration (ms)', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Total Tokens', 'Est. Cost', 'Status'];
   const rows = lastFilteredDispatches.map(d => {
     const total = d.input + d.output + d.cache_read + d.cache_creation;
-    const cost = calcCost(d.model, d.input, d.output, d.cache_read, d.cache_creation);
+    const cost = dailyUsageCost(d);
     return [d.agent_type, d.agent_id, d.start, d.model, d.turns,
             d.tool_uses != null ? d.tool_uses : '', d.duration_ms != null ? d.duration_ms : '',
-            d.input, d.output, d.cache_read, d.cache_creation, total, cost.toFixed(4), d.status || ''];
+            d.input, d.output, d.cache_read, d.cache_creation, total, hasUsageCost(d) ? cost.toFixed(4) : '', d.status || ''];
   });
   downloadCSV('subagent_dispatches', header, rows);
 }
@@ -2590,7 +2603,7 @@ function chartGapNote(kind) {
   });
   if (!missing.length) {
     if (kind === 'tokens' && providers.some(p => p.provider === 'deepseek' && (p.model_costs || []).length)) {
-      return 'DeepSeek is one daily total here. Each DeepSeek model’s spend is in Cost by Model.';
+      return 'DeepSeek is one daily total here. Its 30-day spend by model is in Accounts.';
     }
     return '';
   }

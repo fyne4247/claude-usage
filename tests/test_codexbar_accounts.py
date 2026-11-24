@@ -149,7 +149,8 @@ class NormalizeTests(unittest.TestCase):
             ]},
         })
         self.assertEqual(item["chart_rows"][0]["model"], "deepseek (account)")
-        self.assertEqual(item["chart_rows"][0]["input"], 1000)
+        self.assertEqual(item["chart_rows"][0]["input"], 0)
+        self.assertEqual(item["chart_rows"][0]["unclassified"], 1000)
         self.assertEqual(item["chart_rows"][0]["cost"], 2.5)
         self.assertEqual(item["model_costs"], [{"model": "deepseek-flash", "cost": 2.5, "provider": "deepseek"}])
 

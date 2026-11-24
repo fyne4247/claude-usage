@@ -142,6 +142,8 @@ Codex rollout files contain per-event token deltas and rate-limit snapshots. `co
 
 `dashboard.py` serves a single-page dashboard on `localhost:8080` with Chart.js charts (loaded from CDN). It auto-refreshes every 30 seconds and supports model filtering and a date-range dropdown with bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
+**Total Token Usage per Day** combines local Claude, Codex and Grok records with dated account usage from DeepSeek, Mistral and OpenRouter when available. The line follows the selected models and dates. A gap marks a day without records. The breakdown and CSV keep a provider’s unsplit total in its own column. On days covered by the DeepSeek website, the dashboard uses that total once.
+
 **Export CSV** downloads the daily rows behind the token and cost charts for the selected dates and models. The CSV buttons on individual tables download their full filtered results. **Save PNG** downloads an image of the dashboard, and **Save PDF** opens the browser's print dialog. Choose **Save as PDF** there. Both visual exports use the current filters, expanded sections, and visible table rows.
 
 To keep usage grouped after moving a project, put its working-directory aliases in `~/.claude/usage-project-aliases.json`. The file is a JSON object mapping absolute or `~/` paths to project labels. Append `/**` to a path to include its subdirectories. For example, `{"~/old-work/example/**": "projects/example"}` applies that label when the scanner imports work from the old location.
@@ -150,12 +152,19 @@ To keep usage grouped after moving a project, put its working-directory aliases 
 
 ## Cost estimates
 
-Costs are estimates calculated using **Anthropic, DeepSeek, OpenAI, and xAI API pricing**. They are not provider invoices. Anthropic rates are as of June 2026 ([claude.com/pricing#api](https://claude.com/pricing#api)); OpenAI rates use the September 2026 Standard short-context rates ([developers.openai.com/api/docs/pricing](https://developers.openai.com/api/docs/pricing)); xAI rates come from the [xAI pricing table](https://docs.x.ai/developers/pricing).
+The dashboard uses costs reported by accounts and Grok when available. For other local usage it estimates a standard API equivalent per request using the recorded model. Prices can differ from subscription charges, promotional offers and paid speed tiers. A model with no known price still contributes to token totals. Its daily CSV cost is blank.
 
-**Only recognized Claude, DeepSeek, OpenAI, and xAI model names are included in cost calculations.** Local models, unknown models, and internal aliases without a published rate are excluded (shown as `n/a`).
+Claude one-hour cache writes cost twice the base input rate. The scanner recovers the duration from older transcripts where available. Writes without a recorded duration use the five-minute estimate. GPT-6 and GPT-5.6 requests above 272,000 input tokens use the long-context rates. DeepSeek estimates use the dated V4 rates and peak windows. The dashboard keeps the provider’s reported daily cost whenever available. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [OpenAI pricing](https://developers.openai.com/api/docs/pricing) · [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/) · [xAI cost reporting](https://docs.x.ai/developers/cost-tracking)
 
 | Model | Input | Output | Cache Write | Cache Read |
 |-------|-------|--------|------------|-----------|
+| claude-fable-5-2 | $8 | $40 | $10 | $0.20 |
+| claude-fable-5-1 | $10 | $50 | $12.50 | $0.25 |
+| claude-opus-5-5 | $4 | $20 | $5 | $0.20 |
+| claude-opus-5 | $5 | $25 | $6.25 | $0.50 |
+| claude-sonnet-5-5 | $2 | $10 | $2.50 | $0.10 |
+| claude-sonnet-5 | $2 | $10 | $2.50 | $0.20 |
+| claude-haiku-5-5 (up to 100k prompt tokens) | $0.10 | $0.50 | $0.125 | $0.01 |
 | claude-fable-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
 | claude-mythos-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
 | claude-opus-4-8 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
@@ -164,10 +173,15 @@ Costs are estimates calculated using **Anthropic, DeepSeek, OpenAI, and xAI API 
 | claude-sonnet-4-6 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $0.30/MTok |
 | claude-haiku-4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $0.10/MTok |
 
-OpenAI models currently observed in Codex local data are estimated at these Standard short-context rates:
+OpenAI standard rates per million tokens for short requests are shown below.
 
 | Model | Input | Output | Cache Write | Cache Read |
 |-------|-------|--------|------------|-----------|
+| gpt-6.2-astra | $8 | $40 | $10 | $0.40 |
+| gpt-6.2-sol / gpt-6.1-sol | $2 | $10 | $2.50 | $0.10 |
+| gpt-6.1-terra | $1 | $5 | $1.25 | $0.05 |
+| gpt-6-sol | $2 | $10 | $2.50 | $0.20 |
+| gpt-6-luna | $0.10 | $0.50 | $0.125 | $0.01 |
 | gpt-6-astra | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
 | gpt-5.6-sol | $4.00/MTok | $20.00/MTok | $5.00/MTok | $0.40/MTok |
 | gpt-5.6-terra | $2.00/MTok | $12.00/MTok | $2.50/MTok | $0.20/MTok |
@@ -176,7 +190,7 @@ OpenAI models currently observed in Codex local data are estimated at these Stan
 | gpt-5.4 | $2.50/MTok | $15.00/MTok | n/a | $0.25/MTok |
 | gpt-5.4-mini | $0.75/MTok | $4.50/MTok | n/a | $0.075/MTok |
 
-Grok Build models use these current xAI API-equivalent rates for estimates:
+Grok Build uses the recorded cost when available. Its fallback rates per million tokens are shown below.
 
 | Model | Input | Output | Cache Write | Cache Read |
 |-------|-------|--------|------------|-----------|

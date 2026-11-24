@@ -272,10 +272,9 @@ def deepseek_chart_parts(usage):
                 })
     rows = []
     for day in sorted(token_points):
-        rows.append(_chart_row(
-            day, "deepseek (account)", "deepseek",
-            input_tokens=token_points[day], cost=cost_points.get(day, 0),
-        ))
+        row = _chart_row(day, "deepseek (account)", "deepseek", cost=cost_points.get(day, 0))
+        row["unclassified"] = int(token_points[day])
+        rows.append(row)
     return rows, model_costs
 
 
@@ -522,6 +521,12 @@ def read_cache(cache_path=None):
     if not isinstance(data, dict):
         return empty_cache()
     data.setdefault("providers", [])
+    for provider in data["providers"]:
+        if isinstance(provider, dict) and provider.get("provider") == "deepseek":
+            for row in provider.get("chart_rows", []):
+                if isinstance(row, dict) and "unclassified" not in row:
+                    row["unclassified"] = row.get("input", 0)
+                    row["input"] = 0
     data.setdefault("error", None)
     data.setdefault("fetched_at", None)
     return data

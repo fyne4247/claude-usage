@@ -118,6 +118,8 @@ def init_db(conn):
         conn.execute("SELECT message_id FROM turns LIMIT 1")
     except sqlite3.OperationalError:
         conn.execute("ALTER TABLE turns ADD COLUMN message_id TEXT")
+    _ensure_column(conn, "turns", "cache_write_1h", "INTEGER")
+    _ensure_column(conn, "processed_files", "cache_duration_checked", "INTEGER DEFAULT 0")
     # Subagent attribution columns (added in a later schema version)
     _ensure_column(conn, "turns", "is_subagent", "INTEGER DEFAULT 0")
     _ensure_column(conn, "turns", "agent_id", "TEXT")
@@ -149,7 +151,7 @@ def init_db(conn):
                input_tokens, output_tokens,
                cache_read_tokens, cache_creation_tokens,
                0 AS reasoning_output_tokens, tool_name, cwd,
-               is_subagent, agent_id
+               is_subagent, agent_id, cache_write_1h, NULL AS cost_usd_ticks
         FROM turns
         UNION ALL
         SELECT 'codex' AS provider, session_id, timestamp, model,
@@ -159,7 +161,7 @@ def init_db(conn):
                cached_input_tokens AS cache_read_tokens,
                cache_write_input_tokens AS cache_creation_tokens,
                reasoning_output_tokens, NULL AS tool_name, cwd,
-               0 AS is_subagent, NULL AS agent_id
+               0 AS is_subagent, NULL AS agent_id, 0 AS cache_write_1h, NULL AS cost_usd_ticks
         FROM codex_usage_events
         UNION ALL
         SELECT 'grok' AS provider, session_id, timestamp, model,
@@ -169,7 +171,7 @@ def init_db(conn):
                cached_input_tokens AS cache_read_tokens,
                cache_write_input_tokens AS cache_creation_tokens,
                reasoning_output_tokens, NULL AS tool_name, cwd,
-               0 AS is_subagent, NULL AS agent_id
+               0 AS is_subagent, NULL AS agent_id, 0 AS cache_write_1h, cost_usd_ticks
         FROM grok_usage_events;
 
         CREATE VIEW IF NOT EXISTS all_sessions AS
@@ -530,6 +532,7 @@ def parse_jsonl_file(filepath):
                         "output_tokens": output_tokens,
                         "cache_read_tokens": cache_read,
                         "cache_creation_tokens": cache_creation,
+                        "cache_write_1h": cache_write_1h(usage),
                         "tool_name": tool_name,
                         "cwd": cwd,
                         "message_id": message_id,
@@ -657,19 +660,65 @@ def upsert_sessions(conn, sessions):
             ))
 
 
+def cache_write_1h(usage):
+    split = usage.get("cache_creation") if isinstance(usage, dict) else None
+    if not isinstance(split, dict):
+        return None
+    count = split.get("ephemeral_1h_input_tokens")
+    if isinstance(count, int) and 0 <= count <= (usage.get("cache_creation_input_tokens") or 0):
+        return count
+    return None
+
+
+def backfill_cache_durations(conn, files):
+    """Recover duration metadata from previously imported files without replaying usage."""
+    pending = {r[0] for r in conn.execute(
+        "SELECT path FROM processed_files WHERE COALESCE(cache_duration_checked, 0) = 0"
+    )}
+    for path in files:
+        if path not in pending:
+            continue
+        updates = {}
+        try:
+            with open(path, "rb") as stream:
+                for line in stream:
+                    if b'ephemeral_1h_input_tokens' not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(record, dict) or record.get("type") != "assistant":
+                        continue
+                    message = record.get("message") or {}
+                    usage = message.get("usage") or {}
+                    hour = cache_write_1h(usage)
+                    if message.get("id") and hour is not None:
+                        updates[message["id"]] = (hour, usage.get("cache_creation_input_tokens") or 0)
+        except OSError:
+            continue
+        with conn:
+            conn.executemany(
+                "UPDATE turns SET cache_write_1h=? WHERE message_id != '' AND message_id=? "
+                "AND cache_creation_tokens=? AND cache_write_1h IS NULL",
+                [(hour, mid, total) for mid, (hour, total) in updates.items()],
+            )
+            conn.execute("UPDATE processed_files SET cache_duration_checked=1 WHERE path=?", (path,))
+
+
 def insert_turns(conn, turns):
     conn.executemany("""
         INSERT OR IGNORE INTO turns
             (session_id, timestamp, model, input_tokens, output_tokens,
              cache_read_tokens, cache_creation_tokens, tool_name, cwd, message_id,
-             is_subagent, agent_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             is_subagent, agent_id, cache_write_1h)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, [
         (t["session_id"], t["timestamp"], t["model"],
          t["input_tokens"], t["output_tokens"],
          t["cache_read_tokens"], t["cache_creation_tokens"],
          t["tool_name"], t["cwd"], t.get("message_id", ""),
-         t.get("is_subagent", 0), t.get("agent_id"))
+         t.get("is_subagent", 0), t.get("agent_id"), t.get("cache_write_1h"))
         for t in turns
     ])
 
@@ -697,6 +746,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
             print(f"Scanning {d} ...")
         jsonl_files.extend(glob.glob(str(d / "**" / "*.jsonl"), recursive=True))
     jsonl_files.sort()
+    backfill_cache_durations(conn, jsonl_files)
 
     # One-time topic backfill for DBs whose sessions predate topic support: fill
     # topics from title records in already-processed transcripts that an
@@ -858,6 +908,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
                                 "output_tokens": output_tokens,
                                 "cache_read_tokens": cache_read,
                                 "cache_creation_tokens": cache_creation,
+                                "cache_write_1h": cache_write_1h(usage),
                                 "tool_name": tool_name,
                                 "cwd": cwd,
                                 "message_id": message_id,
@@ -894,8 +945,8 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
 
         # Record file as processed (line_count already known from the single read)
         conn.execute("""
-            INSERT OR REPLACE INTO processed_files (path, mtime, lines)
-            VALUES (?, ?, ?)
+            INSERT OR REPLACE INTO processed_files (path, mtime, lines, cache_duration_checked)
+            VALUES (?, ?, ?, 1)
         """, (filepath, mtime, line_count))
         conn.commit()
 

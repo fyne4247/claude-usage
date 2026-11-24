@@ -20,11 +20,11 @@ Latest release is v1.5.5. `origin/DEV` after that tag is only a maintainer note 
 
 ## DeepSeek
 
-Local charts estimate DeepSeek calls saved in Claude Code logs. CodexBar's DeepSeek card is the website total for the same login. The local calls are a subset of that website total. The two dollar amounts are shown separately and are not added together.
+The website supplies a daily token count and cost. On covered dates the dashboard uses that total once and labels it as unsplit. Earlier dates use the available local records. The account card carries the website’s separate 30-day model spend.
 
 ## Chart filter
 
-The dashboard opens with every provider selected. Account cards sit between the hourly chart and the model/project charts, in two rows of three equal boxes that scroll inside themselves. The daily token chart and the Total Tokens number include every selected model, including models without a price. Estimated cost is a separate chart. It uses a known price or a cost the account reported. DeepSeek's per-model spend is listed in Cost by Model and is not added again on top of the website daily total. Mistral, OpenRouter, and DeepSeek daily tokens and model rows are added to the daily and model charts. Local DeepSeek log rows are left out only on days the website total already covers. Older DeepSeek days stay in the charts. Cache reads on the cards are Claude, Codex, Grok, and those older DeepSeek days. Cache writes are Claude only. DeepSeek website days stay in Input because the website does not split cache.
+The first graph shows total tokens per day across selected models. Daily totals, cost, token categories and CSV use the same dated records and filters. Account summaries with no dated records do not contribute tokens. Local day boundaries use UTC. Costs come from reported amounts where available and otherwise use per-request API estimates. Older Claude transcripts are checked once for cache-write durations. Sessions without a recovered duration use the five-minute write estimate.
 
 ## NEXT ACTION
 

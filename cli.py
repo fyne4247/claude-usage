@@ -18,10 +18,17 @@ from scanner import VERSION, CODEX_DIR, GROK_DIR
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
-# Pricing as of September 2026 — Anthropic, DeepSeek, OpenAI, and xAI API estimates
-# (per 1M tokens; OpenAI uses current Standard short-context rates).
+# Standard API rates per million tokens — Anthropic, DeepSeek, OpenAI, and xAI API estimates
+# Request-level adjustments are applied in turn_cost.
 # DeepSeek: https://api-docs.deepseek.com/quick_start/pricing/
 PRICING = {
+    "claude-fable-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write": 10},
+    "claude-fable-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5},
+    "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5},
+    "claude-opus-5": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25},
+    "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    "claude-sonnet-5": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5},
+    "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     # Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
     # (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
     "claude-fable-5":    {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
@@ -39,12 +46,18 @@ PRICING = {
     # DeepSeek V4 — cache miss = input, cache hit = cache_read.
     # No separate cache-write rate; map cache_write to cache-miss (input).
     # Peak-valley: 2× all items during peak hours (see deepseek_is_peak).
-    "deepseek-v4-pro":   {"input": 0.435,  "output": 0.87, "cache_read": 0.003625, "cache_write": 0.435},
-    "deepseek-v4-flash": {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
+    "deepseek-v4-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022, "cache_write": 0.66},
+    "deepseek-v4-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": 0.15},
     # Legacy names (deprecated 2026-07-24) → flash rates.
     "deepseek-chat":     {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
     "deepseek-reasoner": {"input": 0.14,   "output": 0.28, "cache_read": 0.0028,   "cache_write": 0.14},
-    # OpenAI current Standard short-context rates (September 2026).
+    # OpenAI current Standard short-context rates.
+    "gpt-6.2-astra": {"input": 8, "output": 40, "cache_read": 0.4, "cache_write": 10},
+    "gpt-6.2-sol": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.1-sol": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.1-terra": {"input": 1, "output": 5, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6-sol": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5},
+    "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "gpt-6-astra":       {"input": 10.00,  "output": 50.00, "cache_read": 1.00,  "cache_write": 12.50},
     "gpt-5.6-sol":       {"input": 4.00,   "output": 20.00, "cache_read": 0.40,  "cache_write": 5.00},
     "gpt-5.6-terra":     {"input": 2.00,   "output": 12.00, "cache_read": 0.20,  "cache_write": 2.50},
@@ -56,6 +69,8 @@ PRICING = {
     "grok-4.5":          {"input": 2.00,   "output":  6.00, "cache_read": 0.30, "cache_write": 0.00},
     "grok-build-0.1":    {"input": 1.00,   "output":  2.00, "cache_read": 0.20, "cache_write": 0.00},
 }
+
+PRICE_PREFIXES = sorted(PRICING, key=len, reverse=True)
 
 # DeepSeek peak hours (UTC): 01:00–04:00 and 06:00–10:00 → 2× regular rates.
 # Eastern (America/New_York) equivalents:
@@ -111,8 +126,8 @@ def get_pricing(model):
         return None
     if model in PRICING:
         return PRICING[model]
-    for key in PRICING:
-        if model.startswith(key):
+    for key in PRICE_PREFIXES:
+        if model.startswith(key + "-"):
             return PRICING[key]
     # Substring fallback: match model family by keyword
     m = model.lower()
@@ -151,18 +166,66 @@ def get_pricing(model):
     return None
 
 
-def calc_cost(model, inp, out, cache_read, cache_creation, timestamp=None, hour_utc=None):
+def deepseek_request_price(model, timestamp):
+    """Choose the V4 tariff at the recorded UTC time, including the 2026 price changes."""
+    try:
+        dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    stamp = dt.strftime("%Y-%m-%dT%H:%M")
+    pro = "pro" in model.lower()
+    if stamp < "2026-08-16T16:00":
+        return (0.435, 0.87, 0.003625) if pro else (0.14, 0.28, 0.0028)
+    rates = (0.66, 1.98, 0.022) if pro else (0.22, 0.66, 0.007)
+    peak = dt.hour in DEEPSEEK_PEAK_UTC_HOURS
+    if stamp >= "2026-09-10T04:00":
+        if not pro:
+            rates = (0.15, 0.60, 0.003)
+        day = stamp[:10]
+        holiday = "2026-09-25" <= day <= "2026-09-27" or "2026-10-01" <= day <= "2026-10-07"
+        peak = peak and dt.weekday() < 5 and not holiday
+    return tuple(rate * 2 for rate in rates) if peak else rates
+
+
+def calc_cost(model, inp, out, cache_read, cache_creation, timestamp=None, hour_utc=None, cache_write_1h=0):
     p = get_pricing(model)
     if not p:
         return 0.0
+    if timestamp and is_deepseek_model(model):
+        rates = deepseek_request_price(model, timestamp)
+        if rates:
+            miss, output, hit = rates
+            return ((inp + cache_creation) * miss + out * output + cache_read * hit) / 1_000_000
     cost = (
         inp            * p["input"]       / 1_000_000 +
         out            * p["output"]      / 1_000_000 +
         cache_read     * p["cache_read"]  / 1_000_000 +
         cache_creation * p["cache_write"] / 1_000_000
     )
+    if cache_write_1h and model.lower().startswith("claude"):
+        cost += cache_write_1h * (2 * p["input"] - p["cache_write"]) / 1_000_000
     if is_deepseek_model(model) and deepseek_is_peak(timestamp=timestamp, hour_utc=hour_utc):
         cost *= DEEPSEEK_PEAK_MULTIPLIER
+    return cost
+
+
+def turn_cost(model, inp, out, read, write, timestamp, hour_writes, reported_ticks):
+    """Price one recorded request before combining requests into chart or CLI totals."""
+    if reported_ticks is not None:
+        return reported_ticks / 10_000_000_000
+    inp, out, read, write = inp or 0, out or 0, read or 0, write or 0
+    if get_pricing(model) is None:
+        return None
+    prompt = inp + read + write
+    name = (model or "").lower()
+    if name.startswith(("gpt-6", "gpt-5.6")) and prompt > 272_000:
+        return calc_cost(model, 2 * inp, 1.5 * out, 2 * read, 2 * write)
+    cost = calc_cost(model, inp, out, read, write, timestamp=timestamp, cache_write_1h=hour_writes)
+    if name.startswith("claude-haiku-5-5") and prompt > 100_000:
+        return 5 * cost
+    if name.startswith("claude-sonnet-5-5") and timestamp and timestamp[:10] < "2026-10-07":
+        cost += read * 0.10 / 1_000_000
     return cost
 
 
@@ -190,7 +253,7 @@ def aggregate_costs(hour_rows):
             b = {
                 "model": model,
                 "inp": 0, "out": 0, "cr": 0, "cc": 0, "turns": 0,
-                "cost": 0.0,
+                "cost": 0.0, "has_cost": False,
             }
             if day is not None:
                 b["day"] = day
@@ -208,7 +271,10 @@ def aggregate_costs(hour_rows):
         b["cr"] += cr
         b["cc"] += cc
         b["turns"] += turns
-        b["cost"] += calc_cost(model, inp, out, cr, cc, hour_utc=hour)
+        cost = r["cost"] if _row_has(r, "cost") else calc_cost(model, inp, out, cr, cc, hour_utc=hour)
+        if cost is not None:
+            b["cost"] += cost
+            b["has_cost"] = True
     return list(buckets.values())
 
 def fmt(n):
@@ -238,6 +304,7 @@ def require_db():
     # no-op once migrated. Mirrors get_dashboard_data in dashboard.py.
     from scanner import init_db
     init_db(conn)
+    conn.create_function("turn_cost", 8, turn_cost)
     return conn
 
 
@@ -262,6 +329,8 @@ def cmd_today():
             SUM(output_tokens)                        as out,
             SUM(cache_read_tokens)                    as cr,
             SUM(cache_creation_tokens)                as cc,
+            SUM(turn_cost(model, input_tokens, output_tokens, cache_read_tokens,
+                          cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost,
             COUNT(*)                                  as turns
         FROM all_usage
         WHERE substr(timestamp, 1, 10) = ?
@@ -308,7 +377,7 @@ def cmd_today():
         total_cr  += r["cr"]
         total_cc  += r["cc"]
         total_turns += r["turns"]
-        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        cost_text = fmt_cost(cost) if r["has_cost"] else "n/a"
         print(f"  {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
     hr()
@@ -341,6 +410,8 @@ def cmd_week():
             SUM(output_tokens)                         as out,
             SUM(cache_read_tokens)                     as cr,
             SUM(cache_creation_tokens)                 as cc,
+            SUM(turn_cost(model, input_tokens, output_tokens, cache_read_tokens,
+                          cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost,
             COUNT(*)                                   as turns
         FROM all_usage
         WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
@@ -358,6 +429,7 @@ def cmd_week():
         b["inp"] += r["inp"]; b["out"] += r["out"]
         b["cr"] += r["cr"]; b["cc"] += r["cc"]
         b["turns"] += r["turns"]; b["cost"] += r["cost"]
+        b["has_cost"] = b.get("has_cost", False) or r["has_cost"]
     by_model = sorted(
         model_map.values(),
         key=lambda r: -(r["inp"] + r["out"] + r["cr"] + r["cc"]),
@@ -409,7 +481,7 @@ def cmd_week():
         total_cr    += r["cr"]
         total_cc    += r["cc"]
         total_turns += r["turns"]
-        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        cost_text = fmt_cost(cost) if r["has_cost"] else "n/a"
         print(f"    {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
     hr()
@@ -455,6 +527,8 @@ def cmd_stats():
             SUM(output_tokens)                        as out,
             SUM(cache_read_tokens)                    as cr,
             SUM(cache_creation_tokens)                as cc,
+            SUM(turn_cost(model, input_tokens, output_tokens, cache_read_tokens,
+                          cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost,
             COUNT(*)                                  as turns
         FROM all_usage
         GROUP BY model, hour
@@ -546,7 +620,7 @@ def cmd_stats():
     print("  By Model:")
     for r in by_model:
         cost = r["cost"]
-        cost_text = fmt_cost(cost) if get_pricing(r["model"]) else "n/a"
+        cost_text = fmt_cost(cost) if r["has_cost"] else "n/a"
         print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns']):<6}  "
               f"in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={cost_text}")
 
