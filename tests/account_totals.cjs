@@ -43,12 +43,16 @@ check([direct,routed],[local],4,0.5,[routed.model]);
 check([direct],[local],0,0,null,{start:'2026-12-02'});
 check([{...direct,unclassified:0,cost:0}],[local],7,1);
 check([{...direct,unclassified:0,cost:3}],[local],7,3);
+const bill = {...direct, unclassified:0, input:20};
+check([bill],[{...local,day:'2026-12-02',billing_day:bill.day}],20,2);
+check([bill],[{...local,billing_day:'2026-11-30'}],27,3);
 assert.equal(local.cost,1);
 if (process.argv[2]) {
   const accounts=JSON.parse(fs.readFileSync(process.argv[2])).providers.flatMap(p=>p.chart_rows);
   const records=JSON.parse(fs.readFileSync(process.argv[3]));
   const days=new Set(accounts.filter(r=>r.provider==='deepseek' && r.unclassified).map(r=>r.day));
-  const included=accounts.concat(records.filter(r=>!r.model.includes('deepseek') || !days.has(r.day)));
+  const bills=new Set(accounts.filter(r=>r.provider==='deepseek' && r.input+r.output+r.cache_read>0).map(r=>r.day));
+  const included=accounts.concat(records.filter(r=>!r.model.includes('deepseek') || (!days.has(r.day) && !bills.has(r.billing_day))));
   const tokens=included.reduce((n,r)=>n+r.input+r.output+r.cache_read+r.cache_creation+(r.unclassified||0),0);
   const cost=included.reduce((n,r)=>n+(r.cost||0),0);
   check(accounts,records,tokens,cost);

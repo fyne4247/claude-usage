@@ -66,6 +66,7 @@ def get_dashboard_data(db_path=DB_PATH):
     daily_rows = conn.execute("""
         SELECT
             substr(timestamp, 1, 10)   as day,
+            CASE WHEN lower(model) LIKE '%deepseek%' THEN date(timestamp, '-5 hours') END AS billing_day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -75,11 +76,13 @@ def get_dashboard_data(db_path=DB_PATH):
                           cache_creation_tokens, timestamp, cache_write_1h, cost_usd_ticks)) AS cost,
             COUNT(*)                   as turns
         FROM all_usage
-        GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown')
+        GROUP BY day, billing_day, COALESCE(NULLIF(model, ''), 'unknown')
         ORDER BY day, model
     """).fetchall()
 
+    # Exported DeepSeek statements use fixed UTC-05:00. Keep UTC display dates.
     daily_by_model = [{
+        "billing_day":    r["billing_day"],
         "day":            r["day"],
         "model":          r["model"],
         "input":          r["input"] or 0,
@@ -764,7 +767,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Daily totals include all selected models with dated usage. OpenRouter includes archived history and the last 30 completed UTC days, with any BYOK inference costs. DeepSeek reports one combined token count. When selected, its account total replaces local DeepSeek logs on covered days. Deselect the account to see just the local breakdown. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
+    <p>Daily totals include all selected models with dated usage. OpenRouter includes archived history and the last 30 completed UTC days, with any BYOK inference costs. DeepSeek billing exports split tokens by model on UTC−5 days. Website summaries show one combined count. When selected, its account total replaces local DeepSeek logs on covered days. Deselect the account to see just the local breakdown. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -1414,9 +1417,17 @@ function applyFilter() {
   const accountRows = accountChartRows();
   const directDays = accountRows.filter(r => r.provider === 'deepseek' && selectedModels.has(r.model));
   const websiteDeepseekDays = new Set(directDays.filter(r => r.unclassified > 0).map(r => r.day));
-  const spendOnlyDays = new Set(directDays.filter(r => !r.unclassified && r.cost > 0).map(r => r.day));
+  const billedDays = new Set(directDays.filter(r => !r.unclassified && totalTokens(r) > 0).map(r => r.day));
+  const spendOnlyDays = new Set(directDays.filter(r => !totalTokens(r) && r.cost > 0).map(r => r.day));
+  function alreadyCounted(r) {
+    if (!isDeepseekModel(r.model)) return false;
+    if (websiteDeepseekDays.has(r.day)) return true;
+    const billingDay = r.billing_day || (r.hour < 5
+      ? new Date(Date.parse(r.day) - 86400000).toISOString().slice(0,10) : r.day);
+    return billedDays.has(billingDay);
+  }
   const filteredDaily = rawData.daily_by_model.filter(r =>
-    !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
+    !alreadyCounted(r) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
   // For a spend-only day keep the local tokens, but replace the estimate with
@@ -1449,7 +1460,7 @@ function applyFilter() {
 
   // Hourly rows (UTC hour) — used for the hourly chart
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
+    !alreadyCounted(r) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
 
@@ -2621,7 +2632,7 @@ function chartGapNote(kind) {
   });
   if (!missing.length) {
     if (kind === 'tokens' && providers.some(p => p.provider === 'deepseek' && (p.model_costs || []).length)) {
-      return 'DeepSeek is one daily total here. Its 30-day spend by model is in Accounts.';
+      return 'DeepSeek website totals are unsplit. Archived billing statements show individual models.';
     }
     return '';
   }
