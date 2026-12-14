@@ -13,6 +13,7 @@ from datetime import datetime
 
 from cli import turn_cost
 import codexbar_accounts
+import account_history
 
 _ACCOUNT_REFRESH_LOCK = threading.Lock()
 
@@ -763,7 +764,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Daily totals include all selected models with dated usage. OpenRouter includes the last 30 completed UTC days, with any BYOK inference costs. DeepSeek reports one combined token count. When selected, its account total replaces local DeepSeek logs on covered days. Deselect the account to see just the local breakdown. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
+    <p>Daily totals include all selected models with dated usage. OpenRouter includes archived history and the last 30 completed UTC days, with any BYOK inference costs. DeepSeek reports one combined token count. When selected, its account total replaces local DeepSeek logs on covered days. Deselect the account to see just the local breakdown. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -2897,7 +2898,7 @@ def account_status():
 
         threading.Thread(target=_run, daemon=True).start()
     payload["refreshing"] = refreshing
-    return payload
+    return account_history.combine(payload, remember=False)
 
 
 def refresh_accounts_blocking():
@@ -2905,7 +2906,7 @@ def refresh_accounts_blocking():
     with _ACCOUNT_REFRESH_LOCK:
         payload = codexbar_accounts.refresh()
     payload["refreshing"] = False
-    return payload
+    return account_history.combine(payload, remember=False)
 
 
 def serve(host=None, port=None, surface=None):

@@ -606,6 +606,10 @@ def refresh(config_path=None, cache_path=None, binary=None, timeout=45, lookup=T
                                 "check the management key in CodexBar.")
         providers.append(item)
     payload = {"fetched_at": now_iso(), "error": None, "providers": providers}
+    if cache_path is None and config_path is None:
+        import account_history
+        from copy import deepcopy
+        account_history.combine(deepcopy(payload))
     write_cache(payload, cache_path=cache_path)
     return payload
 
