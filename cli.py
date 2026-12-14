@@ -22,6 +22,15 @@ DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usag
 # Request-level adjustments are applied in turn_cost.
 # DeepSeek: https://api-docs.deepseek.com/quick_start/pricing/
 PRICING = {
+    "gpt-6.3-astra": {"input": 8, "output": 40, "cache_read": 0.4, "cache_write": 10},
+    "claude-mythos-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write": 10},
+    "claude-mythos-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5},
+    "deepseek-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": 0.15},
+    "deepseek-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022, "cache_write": 0.66},
+    "deepseek-v4.1-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": 0.15},
+    "grok-4.6": {"input": 2, "output": 6, "cache_read": 0.5, "cache_write": 0},
+    "grok-4.7": {"input": 2, "output": 6, "cache_read": 0.5, "cache_write": 0},
+    "gpt-5.6-sol": {"input": 5, "output": 30, "cache_read": 0.5, "cache_write": 6.25},
     "claude-fable-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write": 10},
     "claude-fable-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5},
     "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5},
@@ -59,7 +68,6 @@ PRICING = {
     "gpt-6-sol": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5},
     "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "gpt-6-astra":       {"input": 10.00,  "output": 50.00, "cache_read": 1.00,  "cache_write": 12.50},
-    "gpt-5.6-sol":       {"input": 4.00,   "output": 20.00, "cache_read": 0.40,  "cache_write": 5.00},
     "gpt-5.6-terra":     {"input": 2.00,   "output": 12.00, "cache_read": 0.20,  "cache_write": 2.50},
     "gpt-5.6-luna":      {"input": 0.20,   "output":  1.20, "cache_read": 0.02,  "cache_write": 0.25},
     "gpt-5.5":           {"input": 5.00,   "output": 30.00, "cache_read": 0.50,  "cache_write": 0.00},
@@ -192,6 +200,9 @@ def calc_cost(model, inp, out, cache_read, cache_creation, timestamp=None, hour_
     p = get_pricing(model)
     if not p:
         return 0.0
+    # Sol's temporary discount ran from Aug 21 through Nov 30 (UTC days).
+    if p is PRICING["gpt-5.6-sol"] and timestamp and "2026-08-21" <= timestamp[:10] < "2026-12-01":
+        p = {"input": 4, "output": 20, "cache_read": 0.4, "cache_write": 5}
     if timestamp and is_deepseek_model(model):
         rates = deepseek_request_price(model, timestamp)
         if rates:
@@ -220,7 +231,7 @@ def turn_cost(model, inp, out, read, write, timestamp, hour_writes, reported_tic
     prompt = inp + read + write
     name = (model or "").lower()
     if name.startswith(("gpt-6", "gpt-5.6")) and prompt > 272_000:
-        return calc_cost(model, 2 * inp, 1.5 * out, 2 * read, 2 * write)
+        return calc_cost(model, 2 * inp, 1.5 * out, 2 * read, 2 * write, timestamp=timestamp)
     cost = calc_cost(model, inp, out, read, write, timestamp=timestamp, cache_write_1h=hour_writes)
     if name.startswith("claude-haiku-5-5") and prompt > 100_000:
         return 5 * cost

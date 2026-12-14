@@ -2,8 +2,8 @@
 
 CodexBar (the menu-bar app) already signs in to each provider, including
 website cookies. This module asks the CodexBar command-line tool for those
-accounts and keeps a small summary for the dashboard. It does not read or
-store API keys.
+accounts and keeps a small summary for the dashboard. OpenRouter's activity
+request reads the configured management key in memory. No key is written to the account cache.
 """
 
 import json
@@ -271,9 +271,9 @@ def deepseek_chart_parts(usage):
                     "provider": "deepseek",
                 })
     rows = []
-    for day in sorted(token_points):
+    for day in sorted(token_points.keys() | cost_points.keys()):
         row = _chart_row(day, "deepseek (account)", "deepseek", cost=cost_points.get(day, 0))
-        row["unclassified"] = int(token_points[day])
+        row["unclassified"] = int(token_points.get(day, 0))
         rows.append(row)
     return rows, model_costs
 
@@ -317,6 +317,11 @@ def parse_openrouter_activity(payloads, latest_completed):
     return rows
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def fetch_openrouter_activity(token, opener=None):
     """Ask OpenRouter for the same activity export CodexBar uses. The key stays in memory."""
     if not token:
@@ -327,7 +332,7 @@ def fetch_openrouter_activity(token, opener=None):
         "https://openrouter.ai/api/v1/activity?date=" + latest,
     ]
     payloads = []
-    open_url = opener or urllib.request.urlopen
+    open_url = opener or urllib.request.build_opener(_NoRedirect()).open
     for url in urls:
         request = urllib.request.Request(url, headers={
             "Authorization": "Bearer " + token,
@@ -345,6 +350,12 @@ def _openrouter_token(config):
     for provider in (config or {}).get("providers") or []:
         if not isinstance(provider, dict) or provider.get("id") != "openrouter":
             continue
+        # CodexBar keeps the activity credential separate from spending keys.
+        management = (provider.get("pluginSecrets") or {}).get("OPENROUTER_MANAGEMENT_API_KEY")
+        if isinstance(management, str) and management.strip():
+            return management.strip()
+        if provider.get("apiKey"):
+            return provider["apiKey"]
         accounts = ((provider.get("tokenAccounts") or {}).get("accounts")) or []
         index = (provider.get("tokenAccounts") or {}).get("activeIndex") or 0
         chosen = None
@@ -548,6 +559,8 @@ def write_cache(payload, cache_path=None):
     path = Path(cache_path) if cache_path else CACHE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.touch(mode=0o600, exist_ok=True)
+    temporary.chmod(0o600)
     temporary.write_text(json.dumps(payload), encoding="utf-8")
     temporary.replace(path)
 
@@ -580,8 +593,17 @@ def refresh(config_path=None, cache_path=None, binary=None, timeout=45, lookup=T
     for provider_id in provider_ids:
         raw = fetch_provider(binary, provider_id, timeout=timeout)
         item = normalize_provider(raw)
-        if provider_id == "openrouter" and not item.get("error"):
-            item["chart_rows"] = fetch_openrouter_activity(openrouter_token)
+        if provider_id == "openrouter":
+            rows = fetch_openrouter_activity(openrouter_token)
+            item["chart_rows"] = rows
+            if rows:
+                tokens = sum(r["input"] + r["output"] for r in rows)
+                spend = sum(r["cost"] for r in rows)
+                item["note"] = (f"Included in daily and model totals for the last 30 completed UTC days"
+                                f" • {tokens:,} tokens • ${spend:,.2f} including BYOK inference.")
+            else:
+                item["note"] = ("No daily OpenRouter activity imported. If you have usage, "
+                                "check the management key in CodexBar.")
         providers.append(item)
     payload = {"fetched_at": now_iso(), "error": None, "providers": providers}
     write_cache(payload, cache_path=cache_path)

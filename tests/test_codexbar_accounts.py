@@ -202,6 +202,23 @@ class ConfigTests(unittest.TestCase):
 
 
 class FetchTests(unittest.TestCase):
+    def test_management_activity_even_when_balance_fails(self):
+        from unittest.mock import patch
+        config = {"providers": [{"id": "openrouter", "enabled": True,
+            "pluginSecrets": {"OPENROUTER_MANAGEMENT_API_KEY": "management-fixture"},
+            "apiKey": "other", "tokenAccounts": {"accounts": [{"token": "spending"}]}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config))
+            cache = Path(tmp) / "cache.json"
+            rows = [accounts._chart_row("2026-12-01", "model", "openrouter", 5, 7, cost=2)]
+            with patch.object(accounts, "fetch_provider", return_value={"provider":"openrouter", "error":"balance unavailable"}), patch.object(accounts, "fetch_openrouter_activity", return_value=rows) as fetch:
+                result = accounts.refresh(config_path=path, cache_path=cache, binary="fixture")
+            fetch.assert_called_once_with("management-fixture")
+            self.assertEqual(result["providers"][0]["chart_rows"], rows)
+            self.assertNotIn("management-fixture", cache.read_text())
+
+
     def test_missing_binary_is_a_clear_cache_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache.json"

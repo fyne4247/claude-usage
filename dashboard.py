@@ -763,7 +763,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Daily totals include all selected models with dated usage. DeepSeek reports one combined token count. Its account total takes precedence over local DeepSeek logs on covered days. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
+    <p>Daily totals include all selected models with dated usage. OpenRouter includes the last 30 completed UTC days, with any BYOK inference costs. DeepSeek reports one combined token count. When selected, its account total replaces local DeepSeek logs on covered days. Deselect the account to see just the local breakdown. Each local request uses its model, cache usage and applicable context rate. Claude cache writes with unknown duration use the five-minute rate. Grok and account rows use provider-reported costs when available. Other costs are estimates at standard API rates. Subscription charges and special pricing can differ.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -879,6 +879,15 @@ function tzDisplayName(tzMode) {
 // Peak hours (UTC): 01:00–04:00 & 06:00–10:00 → 2× all rates.
 // Eastern: EST 8–11pm & 1–5am · EDT 9pm–midnight & 2–6am.
 const PRICING = {
+  'gpt-6.3-astra': { input: 8, output: 40, cache_write: 10, cache_read: 0.4 },
+  'claude-mythos-5-2': { input: 8, output: 40, cache_write: 10, cache_read: 0.2 },
+  'claude-mythos-5-1': { input: 10, output: 50, cache_write: 12.5, cache_read: 0.25 },
+  'deepseek-flash': { input: 0.15, output: 0.6, cache_write: 0.15, cache_read: 0.003 },
+  'deepseek-pro': { input: 0.66, output: 1.98, cache_write: 0.66, cache_read: 0.022 },
+  'deepseek-v4.1-flash': { input: 0.15, output: 0.6, cache_write: 0.15, cache_read: 0.003 },
+  'grok-4.6': { input: 2, output: 6, cache_write: 0, cache_read: 0.5 },
+  'grok-4.7': { input: 2, output: 6, cache_write: 0, cache_read: 0.5 },
+  'gpt-5.6-sol': { input: 5, output: 30, cache_write: 6.25, cache_read: 0.5 },
   // Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
   // (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
   'claude-fable-5-2': { input: 8, output: 40, cache_write: 10, cache_read: 0.2 },
@@ -913,7 +922,6 @@ const PRICING = {
   'gpt-6-sol': { input: 2, output: 10, cache_write: 2.5, cache_read: 0.2 },
   'gpt-6-luna': { input: 0.1, output: 0.5, cache_write: 0.125, cache_read: 0.01 },
   'gpt-6-astra':   { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
-  'gpt-5.6-sol':   { input: 4.00,  output: 20.00, cache_write: 5.00,  cache_read: 0.40 },
   'gpt-5.6-terra': { input: 2.00,  output: 12.00, cache_write: 2.50,  cache_read: 0.20 },
   'gpt-5.6-luna':  { input: 0.20,  output:  1.20, cache_write: 0.25,  cache_read: 0.02 },
   'gpt-5.5':       { input: 5.00,  output: 30.00, cache_write: 0.00, cache_read: 0.50 },
@@ -1403,11 +1411,20 @@ function applyFilter() {
   // The website total only covers its own days. Hide the local DeepSeek log
   // on those days so the same calls are not added twice. Older days stay.
   const accountRows = accountChartRows();
-  const websiteDeepseekDays = new Set(accountRows.filter(r => r.provider === 'deepseek').map(r => r.day));
+  const directDays = accountRows.filter(r => r.provider === 'deepseek' && selectedModels.has(r.model));
+  const websiteDeepseekDays = new Set(directDays.filter(r => r.unclassified > 0).map(r => r.day));
+  const spendOnlyDays = new Set(directDays.filter(r => !r.unclassified && r.cost > 0).map(r => r.day));
   const filteredDaily = rawData.daily_by_model.filter(r =>
     !(websiteDeepseekDays.has(r.day) && isDeepseekModel(r.model)) &&
     selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
   );
+  // For a spend-only day keep the local tokens, but replace the estimate with
+  // the account charge. Leave the original data intact for later filter changes.
+  filteredDaily.forEach((r, index) => {
+    if (spendOnlyDays.has(r.day) && isDeepseekModel(r.model)) {
+      filteredDaily[index] = {...r, cost: 0};
+    }
+  });
   for (const r of accountRows) {
     if (!selectedModels.has(r.model)) continue;
     if (start && r.day < start) continue;
@@ -2688,8 +2705,10 @@ function renderAccounts(payload) {
     return '<article class="account-card"><h3>' + esc(provider.name || provider.provider || 'Account') + '</h3><div class="account-sub">' + esc(bits.join(' · ')) + '</div>' + extra + error + windows + pace + details + note + '</article>';
   }).join('');
   if (rawData) {
-    const added = accountModelNames().filter(m => !allModelsList.includes(m));
-    if (added.length) buildFilterUI(rawData.all_models);
+    const models = new Set([...rawData.all_models, ...accountModelNames()]);
+    if (models.size !== allModelsList.length || allModelsList.some(m => !models.has(m))) {
+      buildFilterUI(rawData.all_models);
+    }
     applyFilter();
   } else {
     updateChartGapNotes();

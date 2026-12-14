@@ -63,7 +63,7 @@ class TestGetPricing(unittest.TestCase):
     def test_current_openai_standard_short_context_prices(self):
         expected = {
             "gpt-6-astra": (10.00, 50.00, 1.00, 12.50),
-            "gpt-5.6-sol": (4.00, 20.00, 0.40, 5.00),
+            "gpt-5.6-sol": (5.00, 30.00, 0.50, 6.25),
             "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
             "gpt-5.6-luna": (0.20, 1.20, 0.02, 0.25),
         }
@@ -232,12 +232,22 @@ class TestCalcCost(unittest.TestCase):
         cost = calc_cost("gpt-4o", 1_000_000, 500_000, 0, 0)
         self.assertEqual(cost, 0.0)
 
+    def test_current_and_historical_requests(self):
+        from cli import turn_cost
+        def price(model, day):
+            return turn_cost(model, 300000, 0, 0, 0, day, 0, None)
+        self.assertAlmostEqual(price("gpt-6.3-astra", "2026-12-10"), 4.8)
+        self.assertAlmostEqual(price("gpt-5.6-sol", "2026-08-20"), 3)
+        self.assertAlmostEqual(price("gpt-5.6-sol", "2026-11-30"), 2.4)
+        self.assertAlmostEqual(price("gpt-5.6-sol", "2026-12-01"), 3)
+        self.assertEqual(turn_cost("grok-4.7-build", 100, 0, 0, 0, None, 0, 10000000000), 1)
+
     def test_normalized_codex_input_and_cache_are_each_billed_once(self):
         # The all_usage view converts Codex's inclusive native input count into
         # disjoint ordinary-input and cached-input buckets before costing.
         cost = calc_cost("gpt-5.6-sol", 100_000, 0, 900_000, 0)
-        self.assertAlmostEqual(cost, 100_000 * 4.00 / 1_000_000 +
-                               900_000 * 0.40 / 1_000_000)
+        self.assertAlmostEqual(cost, 100_000 * 5.00 / 1_000_000 +
+                               900_000 * 0.50 / 1_000_000)
 
     def test_normalized_grok_input_and_cache_are_each_billed_once(self):
         cost = calc_cost("grok-4.5-build", 100_000, 0, 900_000, 0)
