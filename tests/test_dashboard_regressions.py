@@ -150,6 +150,44 @@ console.log(JSON.stringify(outcomes));
                         self.assertEqual(sorted(row[1] for row in export["rows"]), tools)
                     self.assertAlmostEqual(sum(float(row[-1]) for row in export["rows"]), cost, places=4)
 
+    def test_model_table_and_csv_distinguish_total_and_uncached_input(self):
+        actual = self.run_script(r"""
+const base = {day:'2026-04-08', model:'claude-opus-5-5', turns:1, input:2, output:50,
+              cache_read:2500000000, cache_creation:100, cache_creation_1h:40};
+rawData = {sessions_all:[], daily_by_model:[
+  base,
+  {...base, day:'2026-04-09', cache_read:200, cache_creation:10, cache_creation_1h:0},
+  {...base, model:'other', input:500, cache_read:0, cache_creation:0, cache_creation_1h:0},
+]};
+selectedModels = new Set([base.model, 'other']);
+renderDailyChart = renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+let csv;
+downloadCSV = (name, header, rows) => { csv = {header, rows}; };
+function sortedBy(column, start) {
+  getRangeBounds = () => ({start});
+  setModelSort(column);
+  exportModelCSV();
+  return {...csv, table:elements['model-cost-body'].innerHTML};
+}
+console.log(JSON.stringify([sortedBy('total_input'), sortedBy('total_input'),
+                            sortedBy('input'), sortedBy('total_input', '2026-04-09')]));
+""")
+        desc, asc, uncached, filtered = actual
+        self.assertEqual(desc["header"], ["Model", "Turns", "Total Input", "Uncached Input",
+                                          "Cache Read", "Cache Creation", "Output", "Est. Cost"])
+        table = dashboard.HTML_TEMPLATE.split('id="sec-cost-model"', 1)[1].split("</thead>", 1)[0]
+        self.assertEqual([h.strip() for h in re.findall(r"<th\b[^>]*>([^<]+)", table)], desc["header"])
+        self.assertEqual(desc["rows"][0][:-1],
+                         ["claude-opus-5-5", 2, 2_500_000_314, 4, 2_500_000_200, 110, 100])
+        self.assertIn("2.50B", desc["table"])
+        self.assertEqual(asc["rows"], desc["rows"][::-1])
+        self.assertEqual(uncached["rows"][0][2:4], [500, 500])
+        self.assertEqual(len(filtered["rows"]), 1)
+        self.assertEqual(filtered["rows"][0][2:4], [212, 2])
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", filtered["table"])
+        self.assertEqual([re.sub(r"<[^>]+>", "", c) for c in cells[2:7]],
+                         ["212", "2", "200", "10", "50"])
+
     def test_cache_hit_rate_and_write_share_match_fixture_db(self):
         opus, sonnet, local = "claude-opus-4-7", "claude-sonnet-4-6", "gemma"
         fixture = [
