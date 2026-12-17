@@ -251,6 +251,8 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
+          # A token copied from a terminal can include line breaks.
+          CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN//[[:space:]]/}"
           test -n "$CLAUDE_CODE_OAUTH_TOKEN" || {
             echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN repository secret to enable reviews."
             exit 1
@@ -274,7 +276,29 @@ jobs:
               --settings '{"disableAllHooks":true,"disableClaudeAiConnectors":true}' \
               --system-prompt "$prompt" \
               < "$work/diff.json" > "$work/response.json" 2> "$work/claude-error.log"; then
-            echo "::error::Claude did not complete the review. Check the subscription and repository secret."
+            # Never print the CLI output or stderr. Both may contain private text.
+            python3 - "$work/response.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          try:
+              response = json.loads(Path(sys.argv[1]).read_text())
+          except (OSError, ValueError):
+              response = None
+          status = response.get("api_error_status") if isinstance(response, dict) else None
+          errors = {
+              400: "Claude rejected the review request (400).",
+              401: "Claude rejected the login (401). Refresh CLAUDE_CODE_OAUTH_TOKEN with claude setup-token.",
+              403: "Claude denied access (403). Check the subscription and model permissions.",
+              404: "Claude could not find the requested model or endpoint (404).",
+              429: "Claude reported a usage or rate limit (429).",
+              500: "Claude reported a server error (500).",
+              529: "Claude is overloaded (529).",
+          }
+          message = errors.get(status) if type(status) is int else None
+          print("::error::" + (message or "The Claude CLI failed without a recognized service error."))
+          PY
             exit 1
           fi
 
