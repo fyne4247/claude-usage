@@ -1,5 +1,6 @@
-# Automatic text-diff reviews for same-repository pull requests.
-# For a fork, use Actions > Claude PR review > Run workflow on the default
+# Automatic text-only reviews use the standard PR event. Forks and Dependabot
+# do not receive the Actions secret, so keep them on the manual path.
+# For a manual review, use Actions > Claude PR review > Run workflow on the default
 # branch. Enter the PR number and full current head SHA. GitHub requires write
 # access for dispatch, and a new fork commit needs a new request.
 # Set the CLAUDE_CODE_OAUTH_TOKEN repository secret with `claude setup-token`.
@@ -8,7 +9,7 @@
 name: Claude PR review
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
   workflow_dispatch:
     inputs:
@@ -26,8 +27,10 @@ permissions: {}
 jobs:
   review:
     if: >-
-      (github.event_name == 'pull_request_target' &&
+      (github.event_name == 'pull_request' &&
        github.event.pull_request.draft == false &&
+       github.actor != 'dependabot[bot]' &&
+       github.event.pull_request.user.login != 'dependabot[bot]' &&
        github.event.pull_request.head.repo.id == github.event.repository.id) ||
       (github.event_name == 'workflow_dispatch' &&
        github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
