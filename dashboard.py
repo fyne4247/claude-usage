@@ -394,6 +394,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .peak-swatch { width: 10px; height: 10px; background: var(--red); border-radius: 2px; display: inline-block; }
 
   table { width: 100%; border-collapse: collapse; }
+  #sec-cost-model { --muted: #a0a0a1; }
   th { text-align: left; padding: 8px 12px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); border-bottom: 1px solid var(--border); white-space: nowrap; }
   th.sortable { cursor: pointer; user-select: none; }
   th.sortable:hover { color: var(--text); }
@@ -687,14 +688,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="table-card" id="sec-cost-model" data-card="cost-by-model">
     <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Cost by Model</div><button class="export-btn" onclick="exportModelCSV()" title="Export all filtered models to CSV">&#x2913; CSV</button></div>
+    <p class="chart-scope-note">Total Input = Uncached Input + Cache Read + Cache Creation</p>
     <table>
       <thead><tr>
         <th>Model</th>
         <th class="sortable" onclick="setModelSort('turns')">Turns <span class="sort-icon" id="msort-turns"></span></th>
-        <th class="sortable" onclick="setModelSort('input')">Input <span class="sort-icon" id="msort-input"></span></th>
-        <th class="sortable" onclick="setModelSort('output')">Output <span class="sort-icon" id="msort-output"></span></th>
+        <th class="sortable" onclick="setModelSort('total_input')">Total Input <span class="sort-icon" id="msort-total_input"></span></th>
+        <th class="sortable" onclick="setModelSort('input')">Uncached Input <span class="sort-icon" id="msort-input"></span></th>
         <th class="sortable" onclick="setModelSort('cache_read')">Cache Read <span class="sort-icon" id="msort-cache_read"></span></th>
         <th class="sortable" onclick="setModelSort('cache_creation')">Cache Creation <span class="sort-icon" id="msort-cache_creation"></span></th>
+        <th class="sortable" onclick="setModelSort('output')">Output <span class="sort-icon" id="msort-output"></span></th>
         <th>Provider Total (Unsplit)</th>
         <th class="sortable" onclick="setModelSort('cost')">Est. Cost <span class="sort-icon" id="msort-cost"></span></th>
       </tr></thead>
@@ -1394,7 +1397,11 @@ function sortSessions(sessions) {
 
 // ── Aggregation & filtering ────────────────────────────────────────────────
 function totalTokens(row) {
-  return row.input + row.output + row.cache_read + row.cache_creation + (row.unclassified || 0);
+  return totalInputTokens(row) + row.output + (row.unclassified || 0);
+}
+
+function totalInputTokens(row) {
+  return row.input + row.cache_read + row.cache_creation;
 }
 
 function hasUsageCost(row) {
@@ -1491,6 +1498,10 @@ function applyFilter() {
 
   const byModel = Object.values(modelMap).sort((a, b) =>
     totalTokens(b) - totalTokens(a));
+  for (const m of byModel) {
+    // An unsplit provider total can include output, so the full input is unknown.
+    m.total_input = m.unclassified ? null : totalInputTokens(m);
+  }
 
   // By project: aggregate from filtered sessions
   const projMap = {};
@@ -2036,8 +2047,10 @@ function sortModels(byModel) {
       av = modelEstCost(a);
       bv = modelEstCost(b);
     } else {
-      av = a[modelSortCol] ?? 0;
-      bv = b[modelSortCol] ?? 0;
+      av = a[modelSortCol];
+      bv = b[modelSortCol];
+      // Keep unknown input totals below known values in either direction.
+      if (av == null || bv == null) return Number(av == null) - Number(bv == null);
     }
     if (av < bv) return modelSortDir === 'desc' ? 1 : -1;
     if (av > bv) return modelSortDir === 'desc' ? -1 : 1;
@@ -2054,13 +2067,17 @@ function renderModelCostTable(byModel) {
     const costCell = m.hasCost
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
+    const totalInputCell = m.total_input == null
+      ? '<td class="num muted" title="The provider did not separate input and output.">n/a</td>'
+      : `<td class="num" title="${m.total_input.toLocaleString()} tokens"><strong>${fmt(m.total_input)}</strong></td>`;
     return `<tr>
       <td><span class="model-tag">${esc(m.model)}</span></td>
       <td class="num">${fmt(m.turns)}</td>
+      ${totalInputCell}
       <td class="num">${fmt(m.input)}</td>
-      <td class="num">${fmt(m.output)}</td>
       <td class="num">${fmt(m.cache_read)}</td>
       <td class="num">${fmt(m.cache_creation)}</td>
+      <td class="num">${fmt(m.output)}</td>
       <td class="num">${fmt(m.unclassified || 0)}</td>
       ${costCell}
     </tr>`;
@@ -2207,10 +2224,11 @@ function exportDailyCSV() {
 }
 
 function exportModelCSV() {
-  const header = ['Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Provider Total (Unsplit)', 'Est. Cost'];
+  const header = ['Model', 'Turns', 'Total Input', 'Uncached Input', 'Cache Read', 'Cache Creation', 'Output', 'Provider Total (Unsplit)', 'Est. Cost'];
   const rows = sortModels(lastByModel).map(m => {
     const cost = modelEstCost(m);
-    return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, m.unclassified || 0, m.hasCost ? cost.toFixed(4) : ''];
+    return [m.model, m.turns, m.total_input ?? '', m.input, m.cache_read, m.cache_creation,
+      m.output, m.unclassified || 0, m.hasCost ? cost.toFixed(4) : ''];
   });
   downloadCSV('cost_by_model', header, rows);
 }

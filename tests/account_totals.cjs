@@ -36,6 +36,7 @@ function check(accounts, records, tokens, cost, select, bounds={}) {
     assert(Math.abs(values.reduce((n,r) => n+r.cost,0)-cost)<1e-7);
   }
   assert(Math.abs(result.cost-cost)<1e-7);
+  return result.byModel;
 }
 check([direct,routed],[local],24,2.5);
 check([direct,routed],[local],7,1,[local.model]);
@@ -47,6 +48,39 @@ const bill = {...direct, unclassified:0, input:20};
 check([bill],[{...local,day:'2026-12-02',billing_day:bill.day}],20,2);
 check([bill],[{...local,billing_day:'2026-11-30'}],27,3);
 assert.equal(local.cost,1);
+
+// Exercise the same model sorting and CSV export as the dashboard.
+const exportModels = new Function('lastByModel', 'modelSortCol', 'modelSortDir', `
+  ${section('function modelEstCost', 'function renderModelCostTable')}
+  ${section('function exportModelCSV', 'function exportSessionsCSV')}
+  let csv;
+  function downloadCSV(name, header, rows) { csv = {name, header, rows}; }
+  exportModelCSV();
+  return csv;
+`);
+const cached = {...row, model:'claude-opus-5-5', input:2, cache_read:2100000000,
+  cache_creation:100, output:50, turns:1, cost:1.25};
+const next = {...cached, day:'2026-12-02', cache_read:200, cache_creation:10};
+const plain = {...row, model:'other', input:500, output:900, turns:1, cost:0};
+const models = check([direct], [cached, next, plain], 2100001834, 4.5);
+const modelCSV = exportModels(models, 'total_input', 'desc');
+assert.equal(modelCSV.name, 'cost_by_model');
+assert.deepEqual(modelCSV.header, ['Model', 'Turns', 'Total Input', 'Uncached Input',
+  'Cache Read', 'Cache Creation', 'Output', 'Provider Total (Unsplit)', 'Est. Cost']);
+const modelTable = section('id="sec-cost-model"', '<tbody id="model-cost-body"');
+const headings = [...modelTable.matchAll(/<th\b[^>]*>([^<]+)/g)].map(m => m[1].trim());
+assert.deepEqual(headings, modelCSV.header);
+assert.deepEqual(modelCSV.rows, [
+  [cached.model, 2, 2100000314, 4, 2100000200, 110, 100, 0, '2.5000'],
+  [plain.model, 1, 500, 500, 0, 0, 900, 0, '0.0000'],
+  [direct.model, 0, '', 0, 0, 0, 0, 20, '2.0000'],
+]);
+assert.deepEqual(exportModels(models, 'total_input', 'asc').rows.map(r => r[0]),
+  [plain.model, cached.model, direct.model]);
+assert.equal(exportModels(models, 'input', 'desc').rows[0][0], plain.model);
+const filtered = check([direct], [cached, next, plain], 262, 1.25, [cached.model], {start:next.day});
+assert.equal(exportModels(filtered, 'total_input', 'desc').rows[0][2], 212);
+
 if (process.argv[2]) {
   const accounts=JSON.parse(fs.readFileSync(process.argv[2])).providers.flatMap(p=>p.chart_rows);
   const records=JSON.parse(fs.readFileSync(process.argv[3]));
